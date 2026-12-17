@@ -1,8 +1,8 @@
 # UNCANNY EYE — коллекция попыток объединения
 
 Процедурный интерактивный глаз (UNCANNY EYE, проект Gemini 4 Carbon из Arena AI)
-в нескольких вариантах объединения на Rust + WebAssembly. Все папки ниже —
-самостоятельные проекты с собственным Cargo-воркспейсом и React/TypeScript UI.
+в нескольких вариантах объединения. Большинство папок — самостоятельные проекты
+с Cargo-воркспейсом и React/TypeScript UI; есть и варианты на Next.js.
 
 | Папка | Кратко |
 |---|---|
@@ -13,6 +13,9 @@
 | `3d-best-eye-v4-2nd-try/` | Unified Rust/WASM на `wasm-bindgen`, CLI на `crossterm` с `--stdin-json`, живые замеры в headless Chromium. `dist/index.html` ~1075 KB. |
 | `4th-best-eye-v4-2nd-try/` | Unified Rust/WASM, 22 радужки, 14 оттенков кожи, 9 режимов рендеринга, 12 эмоций, API v4.0. `dist/index.html` ~790 KB. |
 | `5th-best-eye-v4-2nd-try/` | Rust/WASM на `wasm-bindgen`, 22 радужки, 13 оттенков кожи, метрики визуального сходства (99.77% / 99.39%), 9 тестов ядра. `dist/index.html` ~1121 KB. |
+| `1st-best-eye-v4-3rd-try/` | React/Vite UI + `unified-rust` (Cargo-воркспейс core/wasm/cli). Аудит-скриншоты в `_audit_tmp` в репозиторий не залиты. |
+| `2nd-best-eye-v4-3rd-try/` | Next.js 16 + PostgreSQL/Drizzle dashboard (аудит, бенчмарки, пресеты, скины, экспорт blueprint) + `unified-rust` v4.1 с целью 180 Hz. README и замеры улучшений — в `unified-rust/README.md`. |
+| `3rd-best-eye-v4-3rd-try/` | React/Vite UI вокруг движка `src/engines/v180` (180-кадровая анимация), аудит-панели, визуальные референсы, unified adapter. Без Rust. |
 
 В папках v4 также лежат `legacy/` (исходные TS-проекты) и `docs/` со
 скриншотами/референсами, где они есть. Сборки `target/` в репозиторий не

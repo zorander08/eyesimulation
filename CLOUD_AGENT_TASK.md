@@ -16,9 +16,12 @@
 | `3d-best-eye-v4-2nd-try/` | Unified Rust/WASM на `wasm-bindgen`, CLI на `crossterm`, живые замеры в Chromium. |
 | `4th-best-eye-v4-2nd-try/` | Unified Rust/WASM, 22 радужки, 14 оттенков кожи, 9 режимов рендеринга. |
 | `5th-best-eye-v4-2nd-try/` | Rust/WASM на `wasm-bindgen`, 22 радужки, 13 оттенков кожи, метрики визуального сходства, 9 тестов ядра. |
+| `1st-best-eye-v4-3rd-try/` | React/Vite UI + `unified-rust` (core/wasm/cli). Аудит-скриншоты в `_audit_tmp` не включены. |
+| `2nd-best-eye-v4-3rd-try/` | Next.js 16 + PostgreSQL/Drizzle dashboard (аудит, бенчмарки, пресеты, скины, экспорт blueprint) + `unified-rust` v4.1 с целью 180 Hz; см. `unified-rust/README.md`. |
+| `3rd-best-eye-v4-3rd-try/` | React/Vite UI вокруг движка `src/engines/v180` (180-кадровая анимация), аудит-панели, визуальные референсы, unified adapter. Без Rust. |
 | корень (`src/`, `index.html`, `package.json`, …) | Ранняя версия **Interactive Terminal Eye** (React-глаз + standalone ASCII/ANSI `src/assets/eye.py`) — источник идей, если чего-то не хватает в попытках. |
 
-Каждая папка v4 содержит `legacy/` с исходными TS-проектами и, где есть,
+В части папок v4 есть `legacy/` с исходными TS-проектами и, где есть,
 `docs/` с референсами. Сборки `target/` в репозиторий не включены.
 
 Исходный репозиторий:
