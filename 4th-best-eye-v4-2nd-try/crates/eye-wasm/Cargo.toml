@@ -1,0 +1,12 @@
+[package]
+name = "eye-wasm"
+version = "4.0.0"
+edition = "2021"
+description = "WebAssembly bindings for UNCANNY EYE core engine."
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+eye-core = { path = "../eye-core" }

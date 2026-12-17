@@ -1,0 +1,7 @@
+[package]
+name = "uncanny-eye-core"
+version = "4.0.0"
+edition = "2021"
+description = "Core procedural eye simulation, anatomy, emotion, and ASCII/Pixel rendering engine for UNCANNY EYE."
+
+[dependencies]

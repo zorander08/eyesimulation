@@ -1,37 +1,47 @@
-# UNCANNY EYE — объединённый репозиторий
+# UNCANNY EYE — коллекция попыток объединения
 
-Три варианта процедурного интерактивного глаза (проект Gemini 4 Carbon из Arena AI):
+Процедурный интерактивный глаз (UNCANNY EYE, проект Gemini 4 Carbon из Arena AI)
+в нескольких вариантах объединения на Rust + WebAssembly. Все папки ниже —
+самостоятельные проекты с собственным Cargo-воркспейсом и React/TypeScript UI.
 
-| Папка | Проект |
+| Папка | Кратко |
 |---|---|
-| `best-eye/` | **UNCANNY EYE — Best eye** (`eyesimulation-best-eye`): React 19 + TypeScript + Vite 7 + Tailwind 4, ASCII / ANSI / Pixel-рендеринг, единый HTML-файл. |
-| `second-best-eye/` | **UNCANNY EYE — 2nd best eye** (`eyesimulation-2nd-best-eye`): тот же стек, ASCII / Dense / Color / Pixel-рендеринг, свой набор контролов и инспектора. |
-| `3d-best-eye/` | **UNCANNY EYE — 3D Best Eye** (`uncanny-eye-project-evolution`): React 19 + TypeScript + Vite 7 + Tailwind 4, ядро с профилями и рендерером, `ControlPanel`, `CliDrawer`, `EyePreview`, API/Help-модалки. |
-| корень (`src/`, `index.html`, …) | Ранняя версия **Interactive Terminal Eye**: React-глаз + standalone ASCII/ANSI-глаз `src/assets/eye.py`. |
+| `1st-best-eye-v3-1st-try/` | Rust/WASM, три анатомии (Masculine, Feminine, Entity), 7-вкладочный dashboard в стиле `best-eye`, 12 эмоций, зрачок-сердце, Rust CLI. `dist/index.html` ~703 KB. |
+| `2nd-best-eye-v3-1st-try/` | Rust/WASM, эстетика `second-best-eye`, 15 радужек, 7 оттенков кожи, 16 пресетов, Agent API v4.0, список исправленных багов. `dist/index.html` ~661 KB. |
+| `1st-best-eye-v4-2nd-try/` | Rust/WASM Edition: объединены все три варианта, 22 радужки, 14 оттенков кожи, 9 режимов рендеринга, 12 эмоций, бенчмарки 320×200. `dist/index.html` ~839 KB. |
+| `2nd-best-eye-v4-2nd-try/` | Unified Studio: 24 радужки, 15 оттенков кожи, 12 пресетов, гибридная консоль, подробные бенчмарки WASM/Native. `dist/index.html` ~710 KB. |
+| `3d-best-eye-v4-2nd-try/` | Unified Rust/WASM на `wasm-bindgen`, CLI на `crossterm` с `--stdin-json`, живые замеры в headless Chromium. `dist/index.html` ~1075 KB. |
+| `4th-best-eye-v4-2nd-try/` | Unified Rust/WASM, 22 радужки, 14 оттенков кожи, 9 режимов рендеринга, 12 эмоций, API v4.0. `dist/index.html` ~790 KB. |
+| `5th-best-eye-v4-2nd-try/` | Rust/WASM на `wasm-bindgen`, 22 радужки, 13 оттенков кожи, метрики визуального сходства (99.77% / 99.39%), 9 тестов ядра. `dist/index.html` ~1121 KB. |
+
+В папках v4 также лежат `legacy/` (исходные TS-проекты) и `docs/` со
+скриншотами/референсами, где они есть. Сборки `target/` в репозиторий не
+попали.
 
 ## Задание для облачного агента
 
-Задача «объединить варианты глаза в лучший продукт и переписать на Rust»
+Задача «сравнить попытки, собрать лучший продукт и довести Rust-версию»
 описана в [`CLOUD_AGENT_TASK.md`](CLOUD_AGENT_TASK.md).
 
-## Быстрый запуск вариантов
+## Быстрый запуск любой попытки
 
 ```powershell
-cd best-eye
+cd 5th-best-eye-v4-2nd-try
 npm install
-npm run dev          # сборка одного файла: npm run build -> dist/index.html
+npm run dev          # разработка
+npm run build        # единый файл dist/index.html
+```
 
-cd ../second-best-eye
-npm install
-npm run dev
+Rust-часть (если нужно пересобрать WASM):
 
-cd ../3d-best-eye
-npm install
-npm run dev
+```powershell
+rustup target add wasm32-unknown-unknown
+./scripts/build-wasm.sh
+cargo test --workspace
 ```
 
 ## Источники
 
+- https://github.com/zorander08/eyesimulation
 - https://github.com/zorander08/eyesimulation-best-eye
 - https://github.com/zorander08/eyesimulation-2nd-best-eye
-- https://github.com/zorander08/eyesimulation

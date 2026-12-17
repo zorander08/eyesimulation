@@ -1,0 +1,8 @@
+[package]
+name = "eye-core"
+version = "4.0.0"
+edition = "2021"
+description = "Core procedural eye simulation, anatomy, emotions, behavior, skins, glyphs, and pixel/ASCII renderer for UNCANNY EYE."
+license = "MIT"
+
+[dependencies]

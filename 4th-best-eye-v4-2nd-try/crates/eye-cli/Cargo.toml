@@ -1,0 +1,9 @@
+[package]
+name = "eye-cli"
+version = "4.0.0"
+edition = "2021"
+description = "Native Rust ANSI/ASCII terminal eye CLI (port of legacy src/assets/eye.py)."
+license = "MIT"
+
+[dependencies]
+eye-core = { path = "../eye-core" }

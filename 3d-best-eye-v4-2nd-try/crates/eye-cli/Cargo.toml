@@ -1,0 +1,11 @@
+[package]
+name = "eye-cli"
+version.workspace = true
+edition.workspace = true
+description = "Terminal ASCII/ANSI & NDJSON-driven CLI for UNCANNY EYE"
+
+[dependencies]
+eye-core = { path = "../eye-core" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+crossterm = "0.28"

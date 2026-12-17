@@ -1,0 +1,11 @@
+[package]
+name = "uncanny-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native terminal ANSI/ASCII/Pixel CLI for UNCANNY EYE"
+
+[dependencies]
+uncanny-core = { path = "../uncanny-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

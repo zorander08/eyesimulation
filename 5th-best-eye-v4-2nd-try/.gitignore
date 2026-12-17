@@ -1,0 +1,8 @@
+node_modules/
+dist/
+target/
+.ref-renders/
+.rust-renders/
+*.log
+.DS_Store
+crates/uncanny-wasm/pkg/

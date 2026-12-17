@@ -1,33 +1,38 @@
-# Задание для облачного агента: объединить проекты глаза и переписать на Rust
+# Задание для облачного агента: выбрать лучшую попытку и довести Rust-версию
 
-В репозитории лежат три варианта одного продукта — процедурного «нечеловеческого
-глаза» (UNCANNY EYE, проект Gemini 4 Carbon из Arena AI). Их нужно объединить в
-один лучший продукт и переписать на Rust ради скорости.
+В репозитории лежат несколько самостоятельных попыток объединить процедурный
+«нечеловеческий глаз» (UNCANNY EYE, проект Gemini 4 Carbon из Arena AI) в один
+продукт на **Rust + WebAssembly**. Нужно сравнить их, выбрать лучшую и довести её
+до финального продукта.
 
 ## Что лежит в репозитории
 
-| Папка | Проект | Кратко |
-|---|---|---|
-| `best-eye/` | **UNCANNY EYE — Best eye** (`eyesimulation-best-eye`) | React 19 + TypeScript + Vite 7 + Tailwind 4 (`vite-plugin-singlefile` — сборка в один HTML). Процедурная симуляция глаза: ASCII / ANSI / Pixel-рендеринг, `src/eye/` (anatomy, animation, behavior, config, controller, emotions, glyphs, math, palettes, presets, renderer, types), компоненты `EyeCanvas`, `Inspector`, `CommandBar`, `GazePad`, `ApiModal`, `EyeThumbnail`. |
-| `second-best-eye/` | **UNCANNY EYE — 2nd best eye** (`eyesimulation-2nd-best-eye`) | Тот же стек. Вариант с ASCII / Dense / Color / Pixel-рендерингом, свой `src/eye/` и компоненты `ControlPanel`, `StudioControls`, `ApiDocsModal`, `HelpModal`, `EyeCanvas`, `EyeThumbnail`. |
-| `3d-best-eye/` | **UNCANNY EYE — 3D Best Eye** (`uncanny-eye-project-evolution`) | Тот же стек. Эволюция проекта: своё ядро с профилями (`src/eye/profiles.ts`) и рендерером, `ControlPanel`, `CliDrawer`, `EyePreview`, `UiPrimitives`, `ApiDocsModal`, `HelpModal`. |
-| корень (`src/`, `index.html`, `package.json`, …) | Ранняя версия **Interactive Terminal Eye** | React-глаз (`src/eye/*`, `EyeCanvas`, модалки) + standalone ASCII/ANSI-глаз `src/assets/eye.py` (стили, цвета, эмоции, stdin-json). Можно использовать как источник идей/функций, если чего-то не хватает в двух основных вариантах. |
+| Папка | Кратко |
+|---|---|
+| `1st-best-eye-v3-1st-try/` | Rust/WASM, три анатомии, dashboard в стиле `best-eye`, 12 эмоций, зрачок-сердце, Rust CLI. |
+| `2nd-best-eye-v3-1st-try/` | Rust/WASM, эстетика `second-best-eye`, 15 радужек, 7 оттенков кожи, 16 пресетов, Agent API v4.0, список исправленных багов. |
+| `1st-best-eye-v4-2nd-try/` | Rust/WASM Edition: 22 радужки, 14 оттенков кожи, 9 режимов рендеринга, 12 эмоций. |
+| `2nd-best-eye-v4-2nd-try/` | Unified Studio: 24 радужки, 15 оттенков кожи, 12 пресетов, гибридная консоль. |
+| `3d-best-eye-v4-2nd-try/` | Unified Rust/WASM на `wasm-bindgen`, CLI на `crossterm`, живые замеры в Chromium. |
+| `4th-best-eye-v4-2nd-try/` | Unified Rust/WASM, 22 радужки, 14 оттенков кожи, 9 режимов рендеринга. |
+| `5th-best-eye-v4-2nd-try/` | Rust/WASM на `wasm-bindgen`, 22 радужки, 13 оттенков кожи, метрики визуального сходства, 9 тестов ядра. |
+| корень (`src/`, `index.html`, `package.json`, …) | Ранняя версия **Interactive Terminal Eye** (React-глаз + standalone ASCII/ANSI `src/assets/eye.py`) — источник идей, если чего-то не хватает в попытках. |
 
-Исходные репозитории:
-- https://github.com/zorander08/eyesimulation-best-eye
-- https://github.com/zorander08/eyesimulation-2nd-best-eye
+Каждая папка v4 содержит `legacy/` с исходными TS-проектами и, где есть,
+`docs/` с референсами. Сборки `target/` в репозиторий не включены.
+
+Исходный репозиторий:
 - https://github.com/zorander08/eyesimulation
 
 ## Цель
 
-1. **Сравнить `best-eye/`, `second-best-eye/` и `3d-best-eye/`** (рендерер,
-   анатомия, анимация, поведение, эмоции, глифы, палитры, профили, пресеты,
-   контролы, инспектор, CLI-панель, API-модалки, помощь, производительность) и
-   **собрать один продукт, взяв лучшее из всех**. Не теряй удачные возможности
-   ни одного из вариантов: стили/режимы рендеринга, эмоции, профили, пресеты,
-   управление взглядом, инспектор, API-документацию, экспорт конфигурации и т.п.
-   Спорные места реши в пользу более выразительного, стабильного и быстрого
-   варианта и обоснуй выбор в README/PR.
+1. **Сравнить все папки-попытки** (рендерер, анатомия, анимация, поведение,
+   эмоции, глифы, палитры, профили, пресеты, контролы, инспектор, CLI-панель,
+   API-модалки, помощь, производительность, размер бандла) и **выбрать лучшую**.
+   Не теряй удачные возможности отвергнутых попыток: стили/режимы рендеринга,
+   эмоции, профили, пресеты, управление взглядом, инспектор, API-документацию,
+   экспорт конфигурации и т.п. Спорные места реши в пользу более выразительного,
+   стабильного и быстрого варианта и обоснуй выбор в README/PR.
 2. **Переписать всё на Rust**, чтобы работало быстрее. Ожидается:
    - ядро симуляции и рендеринга (анатомия, поведение, анимация, эмоции,
      глифы, палитры, canvas-рендерер) — на Rust, компилируемый в WebAssembly
@@ -56,10 +61,9 @@
 ## Как работать
 
 - Работай в отдельной ветке и открывай PR в `main`.
-- Сначала сравни все проекты: `best-eye/src/**`, `second-best-eye/src/**` и
-  `3d-best-eye/src/**` (особенно `src/eye/renderer.ts`, `anatomy.ts`,
-  `behavior.ts`, `emotions.ts`, `controller.ts`, `profiles.ts`, `App.tsx` и
-  компоненты), а также корневой `src/`.
+- Сначала сравни все попытки: `*/src/**` и `*/crates/**` во всех папках
+  (особенно `renderer`, `anatomy`, `behavior`, `emotions`, `controller`,
+  `profiles`, `App.tsx` и компоненты), а также корневой `src/`.
 - Этапы: (1) аудит различий и список возможностей к объединению, (2) каркас
   Rust-воркспейса (ядро + WASM + UI), (3) перенос ядра симуляции/рендеринга,
   (4) перенос UI и контролов, (5) терминальный режим при желании, (6) тесты,
