@@ -1,51 +1,45 @@
-//! High-performance unified Rust renderer with zero per-frame heap allocations.
-//!
-//! Strictly preserves the visual identity of all three source profiles:
-//! - **Masculine** -> verbatim shader & geometry of `second-best-eye/` (Hunter Eye).
-//! - **Feminine**  -> verbatim shader & geometry of `3d-best-eye/` (Anime-Inspired Realism).
-//! - **Entity**    -> preserved floating organic mantle from `best-eye/` / `second-best-eye/`.
-//!
-//! Outputs both:
-//! - `rgba` (`pix_w * pix_h * 4`) for blazing-fast Canvas `ImageData` Pixel RGB (Half-Block 2×Y or HD), and
-//! - `chars` (`u32`), `fg` (`u8*3`), `bg` (`u8*3`), `has_bg` (`u8`) for ASCII/ANSI/half-block export.
+//! Unified CPU renderer for UNCANNY EYE supporting:
+//! - Masculine (faithful port of `second-best-eye/`)
+//! - Feminine (faithful port of `3d-best-eye/`)
+//! - Entity (faithful port of `best-eye/` / `second-best-eye/`)
+//! - Unified Rage vertical slit, dramatic Love dilation, and glowing Heart pupil SDF
+//! - 8 distinct ASCII/Unicode modes + Pixel RGB (ANSI Half-Block `▀/▄` & HD Smooth)
+//! - Zero-allocation reusable per-frame buffers + Plain Text / ANSI / Diff-ANSI export.
+
+use core::f32::consts::{PI, TAU};
+use std::fmt::Write as _;
 
 use crate::anatomy::{
-    build_masculine_rig, entity_aperture_at, eval_cubic, evaluate_pupil, feminine_aperture_at,
-    mantle_outer_radius, masculine_aperture_at, masculine_brow_coverage, AnatomyTables,
-    ApertureSlice, MasculineRig, CORNEA_D_FEM, IRIS_D_ENTITY, IRIS_D_FEM, IRIS_OFFSET_Y_FEM,
-    IRIS_R_ENTITY, IRIS_R_FEM,
+    brow_coverage_at, build_masculine_rig, entity_aperture_at, eval_cubic, feminine_aperture_at,
+    mantle_outer_radius, masculine_aperture_at, pupil_field_ex, AnatomyAssets, ApertureSlice,
+    MasculineRig, IRIS_D, IRIS_D_FEM, IRIS_R_ENTITY, IRIS_R_FEM,
 };
-use crate::glyphs::pick_glyph;
+use crate::config::{AnatomyParams, EyeConfig};
+use crate::glyphs::{compile_custom_ramp, pick_glyph, CompiledCustomRamp};
 use crate::math::{
-    bayer4, clamp, fast_exp, fbm2, gauss, h2, hash2, lerp, luma, mix_rgb, pow_unit, scale_rgb,
-    sstep, u8_to_rgb, vnoise, Rgb, PI, TAU,
+    bayer4, clamp, fbm2, gauss, h2, hash2, lerp, luminance, mix_rgb, normalize3, sstep, vnoise,
+    FastFloat,
 };
 use crate::palettes::{
-    apply_color_grade, get_iris, get_organism, resolve_skin, resolve_void_bg, transform_color,
-    write_ansi_code, IrisPalette, OrganismPalette, SkinPalette,
+    apply_color_grade, resolve_backdrop_rgb_custom, resolve_skin_palette, transform_color,
+    IrisPalette, OrganismPalette, SkinPalette, BACKDROPS, IRISES, LASH_COLORS, ORGANISMS,
 };
 use crate::types::{
-    AnatomyId, AnatomyParams, CellFillMode, CellRegion, ColorModeId, EyeConfig, EyePose,
-    PixelSubMode, RenderModeId, RenderView,
+    AnatomyId, CellFillMode, CellRegion, ColorModeId, EyePose, PixelSubMode, RenderModeId,
+    RenderView, Rgb,
 };
 
 const MANTLE_LUT_N: usize = 256;
 
 const C_WHITE: Rgb = [255.0, 253.0, 249.0];
-const C_COOL_WHITE: Rgb = [232.0, 246.0, 255.0];
 const C_WARM_WHITE: Rgb = [255.0, 246.0, 232.0];
+const C_COOL_WHITE: Rgb = [232.0, 246.0, 255.0];
 const C_FILL: Rgb = [178.0, 212.0, 238.0];
 const C_PUPIL: Rgb = [6.0, 6.0, 9.0];
 const C_RUFF: Rgb = [34.0, 26.0, 28.0];
 const C_TEAR_SHADOW: Rgb = [24.0, 26.0, 36.0];
 
-// Normalized lighting vectors matching `second-best-eye` / `3d-best-eye`
-const LIGHT_M: Rgb = [-0.458_83, -0.532_24, 0.715_77];
-const HALF_M: Rgb = [-0.247_54, -0.287_15, 0.925_36];
-const LIGHT_F: Rgb = [-0.471_40, -0.525_79, core::f32::consts::FRAC_1_SQRT_2];
-const RIM: Rgb = [0.724_59, 0.634_01, 0.271_72];
-
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug)]
 struct SampleOut {
     rgb: Rgb,
     reg: CellRegion,
@@ -60,9 +54,31 @@ struct SampleOut {
     fg_boost: f32,
     is_body: bool,
     alpha: f32,
+    needs_aa: bool,
 }
 
-#[derive(Clone, Copy)]
+impl Default for SampleOut {
+    fn default() -> Self {
+        Self {
+            rgb: [0.0; 3],
+            reg: CellRegion::Void,
+            lum: 0.0,
+            edge_mag: 0.0,
+            dir_x: 1.0,
+            dir_y: 0.0,
+            norm_x: 0.0,
+            norm_y: 0.0,
+            contrast: 0.0,
+            bg_factor: 0.0,
+            fg_boost: 1.0,
+            is_body: false,
+            alpha: 0.0,
+            needs_aa: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 struct TearAnchor {
     ax: f32,
     ay: f32,
@@ -70,35 +86,46 @@ struct TearAnchor {
     cy: f32,
     rx: f32,
     ry: f32,
-    swell: f32,
     alpha: f32,
+    swell: f32,
 }
 
-struct FrameCtx<'a> {
+struct FrameCtx {
     anatomy: AnatomyId,
-    is_pixel: bool,
     rig: Option<MasculineRig>,
-    params: &'a AnatomyParams,
-    iris: &'a IrisPalette,
-    org: &'a OrganismPalette,
+    iris: IrisPalette,
+    org: OrganismPalette,
     skin: SkinPalette,
+    lash_sheen: Rgb,
+    lash_core: Rgb,
     void_bg: Rgb,
-    has_halo: bool,
-    f: Rgb,
-    r_ax: Rgb,
-    d_ax: Rgb,
-    cell_world_y: f32,
-    aa: f32,
-    edge_band: f32,
-    refl: f32,
-    detail: f32,
+    halo_bg: Option<Rgb>,
+    f: [f32; 3],
+    r_ax: [f32; 3],
+    d_ax: [f32; 3],
+    light: [f32; 3],
+    half: [f32; 3],
+    rim: [f32; 3],
     iris_r: f32,
     iris_oval: f32,
     iris_y_off: f32,
+    iris_d: f32,
+    cornea_r: f32,
+    cornea_d: f32,
+    reflections: f32,
+    detail: f32,
+    is_pixel: bool,
+    aa: f32,
+    edge_band: f32,
+    cell_world_y: f32,
+    is_love_clean: bool,
+    view_w: f32,
+    view_h: f32,
 }
 
-/// Compact O(1) software glyph alpha atlas uploaded from the browser canvas font rasterizer
-/// (ported from `180-frames-best-eye` to replace ~8,000 `ctx.fillText` calls/frame with 1 `putImageData`).
+/// Pre-rasterized monospace glyph alpha atlas for zero-`fillText` ASCII→RGBA compositing
+/// (merged from `180-frames-best-eye`, upgraded to packed `u32` stores with zero `unsafe`).
+#[derive(Clone, Debug)]
 pub struct GlyphAtlas {
     pub cell_w: usize,
     pub cell_h: usize,
@@ -136,86 +163,92 @@ impl GlyphAtlas {
                 self.extra.push((cp, s));
             }
         }
-        self.alpha.resize(cell_w * cell_h * self.count, 0);
+        self.extra.sort_unstable_by_key(|&(cp, _)| cp);
+        self.alpha.resize(self.count * cell_w * cell_h, 0);
     }
 
     #[inline(always)]
     pub fn lookup(&self, cp: u32) -> Option<usize> {
         if cp < 128 {
             let s = self.ascii_lut[cp as usize];
-            if s != u16::MAX {
-                Some(s as usize)
-            } else {
-                None
-            }
+            if s == u16::MAX { None } else { Some(s as usize) }
         } else {
-            for &(k, s) in &self.extra {
-                if k == cp {
-                    return Some(s as usize);
-                }
-            }
-            None
+            self.extra
+                .binary_search_by_key(&cp, |&(k, _)| k)
+                .ok()
+                .map(|idx| self.extra[idx].1 as usize)
         }
     }
 }
 
+/// Reusable high-performance procedural renderer.
 pub struct EyeRenderer {
-    tables: AnatomyTables,
-
     pub cols: usize,
     pub rows: usize,
     pub pix_w: usize,
     pub pix_h: usize,
-    pub rgba_w: usize,
-    pub rgba_h: usize,
-    pub last_was_pixel: bool,
+    pub last_is_pixel: bool,
+    pub ox: f32,
+    pub oy: f32,
+    pub pix_ox: f32,
+    pub pix_oy: f32,
+    pub pix_step_x: f32,
+    pub pix_step_y: f32,
+    pub cx: f32,
+    pub cy: f32,
+    pub scale: f32,
 
-    // ASCII / ANSI / Half-block cell grid (size = cols * rows)
+    // ASCII cell output buffers
     pub chars: Vec<u32>,
-    pub region: Vec<u8>,
     pub fg: Vec<u8>,
     pub bg: Vec<u8>,
+    pub bg_rgba: Vec<u8>,
     pub has_bg: Vec<u8>,
 
-    // Output RGBA buffer (Pixel RGB or composited ASCII atlas) for single `putImageData` blit
-    pub rgba: Vec<u8>,
-    pixel_rgb: Vec<u8>,
-    pixel_reg: Vec<u8>,
+    // Pixel RGBA output buffer (pix_w * pix_h * 4)
+    pub pix_rgba: Vec<u8>,
+    pixel_cells_dirty: bool,
 
-    /// Pre-rasterized HiDPI monospace glyph alpha atlas (ported from `180-frames-best-eye`).
+    // Pre-rasterized glyph atlas & packed little-endian RGBA (`0xFF_BB_GG_RR`) ASCII blit buffer
     pub atlas: GlyphAtlas,
-    halfblock_dirty: bool,
-    last_void_bg: [u8; 3],
-    last_has_halo: bool,
+    pub atlas_rgba: Vec<u32>,
+    pub atlas_w: usize,
+    pub atlas_h: usize,
+    pub last_void_bg: [u8; 3],
+    last_halo_bg: Option<Rgb>,
     last_cell_h: f32,
+    max_mantle_r: f32,
 
-    // Per-sample overlay rasterization buffers (size = pix_w * pix_h in pixel, cols * rows in ASCII)
-    ov_w: usize,
-    ov_h: usize,
+    // Diff ANSI snapshot
+    prev_chars: Vec<u32>,
+    prev_fg: Vec<u8>,
+    prev_bg: Vec<u8>,
+    prev_has_bg: Vec<u8>,
+    prev_cols: usize,
+    prev_rows: usize,
+
+    // Scratch overlay buffers sized to grid_w * grid_h
+    grid_w: usize,
+    grid_h: usize,
     strand_cov: Vec<f32>,
     strand_dx: Vec<f32>,
     strand_dy: Vec<f32>,
-    strand_kind: Vec<u8>, // 1=cilia, 2=filament, 3=upper lash, 4=lower lash
+    strand_kind: Vec<u8>,
     vein_cov: Vec<f32>,
     vein_dx: Vec<f32>,
     vein_dy: Vec<f32>,
     spore_cov: Vec<f32>,
+    papilla_cov: Vec<f32>,
 
-    cell_hash: Vec<f32>,
-    mantle_lut: [f32; MANTLE_LUT_N],
-    papilla_x: Vec<f32>,
-    papilla_y: Vec<f32>,
     col_x: Vec<f32>,
     col_ap: Vec<ApertureSlice>,
+    mantle_lut: [f32; MANTLE_LUT_N],
+    papilla_xy: Vec<[f32; 2]>,
     tear_anchors: Vec<TearAnchor>,
 
-    scale: f32,
-    cx: f32,
-    cy: f32,
-    ox: f32,
-    oy: f32,
-    step_x: f32,
-    step_y: f32,
+    // Cached custom ramp
+    custom_key: String,
+    custom_ramp: Option<CompiledCustomRamp>,
 }
 
 impl Default for EyeRenderer {
@@ -226,32 +259,44 @@ impl Default for EyeRenderer {
 
 impl EyeRenderer {
     pub fn new() -> Self {
-        let tables = AnatomyTables::build();
-        let pap_n = tables.papillae.len();
         Self {
-            tables,
             cols: 0,
             rows: 0,
             pix_w: 0,
             pix_h: 0,
-            rgba_w: 0,
-            rgba_h: 0,
-            last_was_pixel: false,
+            last_is_pixel: false,
+            ox: 0.0,
+            oy: 0.0,
+            pix_ox: 0.0,
+            pix_oy: 0.0,
+            pix_step_x: 1.0,
+            pix_step_y: 1.0,
+            cx: 0.0,
+            cy: 0.0,
+            scale: 100.0,
             chars: Vec::new(),
-            region: Vec::new(),
             fg: Vec::new(),
             bg: Vec::new(),
+            bg_rgba: Vec::new(),
             has_bg: Vec::new(),
-            rgba: Vec::new(),
-            pixel_rgb: Vec::new(),
-            pixel_reg: Vec::new(),
+            pix_rgba: Vec::new(),
+            pixel_cells_dirty: false,
             atlas: GlyphAtlas::default(),
-            halfblock_dirty: false,
+            atlas_rgba: Vec::new(),
+            atlas_w: 0,
+            atlas_h: 0,
             last_void_bg: [6, 7, 9],
-            last_has_halo: false,
-            last_cell_h: 10.0,
-            ov_w: 0,
-            ov_h: 0,
+            last_halo_bg: None,
+            last_cell_h: 12.0,
+            max_mantle_r: 2.35,
+            prev_chars: Vec::new(),
+            prev_fg: Vec::new(),
+            prev_bg: Vec::new(),
+            prev_has_bg: Vec::new(),
+            prev_cols: 0,
+            prev_rows: 0,
+            grid_w: 0,
+            grid_h: 0,
             strand_cov: Vec::new(),
             strand_dx: Vec::new(),
             strand_dy: Vec::new(),
@@ -260,255 +305,386 @@ impl EyeRenderer {
             vein_dx: Vec::new(),
             vein_dy: Vec::new(),
             spore_cov: Vec::new(),
-            cell_hash: Vec::new(),
-            mantle_lut: [1.0; MANTLE_LUT_N],
-            papilla_x: vec![0.0; pap_n],
-            papilla_y: vec![0.0; pap_n],
+            papilla_cov: Vec::new(),
             col_x: Vec::new(),
             col_ap: Vec::new(),
+            mantle_lut: [1.0; MANTLE_LUT_N],
+            papilla_xy: vec![[0.0; 2]; 34],
             tear_anchors: Vec::with_capacity(4),
-            scale: 280.0,
-            cx: 0.0,
-            cy: 0.0,
-            ox: 0.0,
-            oy: 0.0,
-            step_x: 1.0,
-            step_y: 1.0,
+            custom_key: String::new(),
+            custom_ramp: None,
         }
     }
 
-    fn ensure(&mut self, cols: usize, rows: usize, pix_w: usize, pix_h: usize, is_pixel: bool) {
-        if cols != self.cols || rows != self.rows {
+    fn ensure_cells(&mut self, cols: usize, rows: usize) {
+        let n = cols * rows;
+        if self.cols != cols || self.rows != rows {
             self.cols = cols;
             self.rows = rows;
-            let n = cols * rows;
             self.chars.resize(n, b' ' as u32);
-            self.region.resize(n, 0);
             self.fg.resize(n * 3, 0);
             self.bg.resize(n * 3, 0);
+            self.bg_rgba.resize(n * 4, 0);
             self.has_bg.resize(n, 0);
-            self.cell_hash.resize(n, 0.0);
-            for r in 0..rows {
-                for c in 0..cols {
-                    self.cell_hash[r * cols + c] = hash2((c * 3 + 11) as i32, (r * 7 + 5) as i32);
-                }
-            }
         }
-        let ow = if is_pixel { pix_w } else { cols };
-        let oh = if is_pixel { pix_h } else { rows };
-        if ow != self.ov_w || oh != self.ov_h {
-            self.ov_w = ow;
-            self.ov_h = oh;
-            let sn = ow * oh;
-            self.strand_cov.resize(sn, 0.0);
-            self.strand_dx.resize(sn, 0.0);
-            self.strand_dy.resize(sn, 0.0);
-            self.strand_kind.resize(sn, 0);
-            self.vein_cov.resize(sn, 0.0);
-            self.vein_dx.resize(sn, 0.0);
-            self.vein_dy.resize(sn, 0.0);
-            self.spore_cov.resize(sn, 0.0);
-            self.col_x.resize(ow, 0.0);
-            self.col_ap.resize(ow, ApertureSlice::default());
+    }
+
+    fn ensure_pixel(&mut self, pw: usize, ph: usize) {
+        let n = pw * ph;
+        if self.pix_w != pw || self.pix_h != ph {
+            self.pix_w = pw;
+            self.pix_h = ph;
+            self.pix_rgba.resize(n * 4, 0);
         }
-        if is_pixel
-            && (pix_w != self.pix_w || pix_h != self.pix_h || self.rgba.len() != pix_w * pix_h * 4)
-        {
-            self.pix_w = pix_w;
-            self.pix_h = pix_h;
-            let pn = pix_w * pix_h;
-            self.rgba.resize(pn * 4, 255);
-            self.pixel_rgb.resize(pn * 3, 0);
-            self.pixel_reg.resize(pn, 0);
-        } else if !is_pixel {
-            self.pix_w = cols;
-            self.pix_h = rows;
+    }
+
+    fn ensure_overlay(&mut self, w: usize, h: usize) {
+        let n = w * h;
+        if self.grid_w != w || self.grid_h != h {
+            self.grid_w = w;
+            self.grid_h = h;
+            self.strand_cov.resize(n, 0.0);
+            self.strand_dx.resize(n, 0.0);
+            self.strand_dy.resize(n, 0.0);
+            self.strand_kind.resize(n, 0);
+            self.vein_cov.resize(n, 0.0);
+            self.vein_dx.resize(n, 0.0);
+            self.vein_dy.resize(n, 0.0);
+            self.spore_cov.resize(n, 0.0);
+            self.papilla_cov.resize(n, 0.0);
+        }
+        if self.col_x.len() < w {
+            self.col_x.resize(w, 0.0);
+            self.col_ap.resize(w, ApertureSlice::default());
+        }
+    }
+
+    #[inline(always)]
+    fn sample_mantle_r(&self, theta: f32) -> f32 {
+        let mut t = if theta < 0.0 { theta + TAU } else { theta };
+        if t < 0.0 || t >= TAU {
+            t -= (t * (1.0 / TAU)).floor() * TAU;
+        }
+        let f = t * (MANTLE_LUT_N as f32 / TAU);
+        let fi = f as usize;
+        let i0 = fi & (MANTLE_LUT_N - 1);
+        let i1 = (fi + 1) & (MANTLE_LUT_N - 1);
+        lerp(self.mantle_lut[i0], self.mantle_lut[i1], f - fi as f32)
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn stamp_thin(
+        &mut self,
+        x: f32,
+        y: f32,
+        ox: f32,
+        oy: f32,
+        step_x: f32,
+        step_y: f32,
+        a: f32,
+        dx: f32,
+        dy: f32,
+        kind: u8,
+    ) {
+        let c = ((self.cx + x * self.scale - ox) / step_x - 0.5).round() as isize;
+        let r = ((self.cy + y * self.scale - oy) / step_y - 0.5).round() as isize;
+        if c < 0 || r < 0 || c >= self.grid_w as isize || r >= self.grid_h as isize {
+            return;
+        }
+        let idx = r as usize * self.grid_w + c as usize;
+        if a > self.strand_cov[idx] {
+            self.strand_cov[idx] = a;
+            self.strand_dx[idx] = dx * 30.0;
+            self.strand_dy[idx] = dy * 30.0;
+            self.strand_kind[idx] = kind;
         }
     }
 
     #[inline]
-    fn sample_mantle_r(&self, theta: f32) -> f32 {
-        let u = (theta.rem_euclid(TAU) / TAU) * MANTLE_LUT_N as f32;
-        let i0 = (u as usize) & (MANTLE_LUT_N - 1);
-        let i1 = (i0 + 1) & (MANTLE_LUT_N - 1);
-        lerp(self.mantle_lut[i0], self.mantle_lut[i1], u - u.floor())
+    #[allow(clippy::too_many_arguments)]
+    fn stamp_strand_aa(
+        &mut self,
+        x: f32,
+        y: f32,
+        ox: f32,
+        oy: f32,
+        step_x: f32,
+        step_y: f32,
+        half_w: f32,
+        a: f32,
+        dx: f32,
+        dy: f32,
+        kind: u8,
+        is_pixel: bool,
+    ) {
+        if !is_pixel {
+            self.stamp_thin(x, y, ox, oy, step_x, step_y, a, dx, dy, kind);
+            return;
+        }
+        let fc = (self.cx + x * self.scale - ox) / step_x - 0.5;
+        let fr = (self.cy + y * self.scale - oy) / step_y - 0.5;
+        let rad_px_x = ((half_w * self.scale) / step_x).clamp(0.68, 5.5);
+        let rad_px_y = ((half_w * self.scale) / step_y).clamp(0.68, 5.5);
+        let rx = (rad_px_x + 0.8).ceil() as isize;
+        let ry = (rad_px_y + 0.8).ceil() as isize;
+        let c0 = (fc.floor() as isize - rx).max(0) as usize;
+        let c1 = ((fc.ceil() as isize + rx).min(self.grid_w as isize - 1)).max(0) as usize;
+        let r0 = (fr.floor() as isize - ry).max(0) as usize;
+        let r1 = ((fr.ceil() as isize + ry).min(self.grid_h as isize - 1)).max(0) as usize;
+        let inv_rx = 1.0 / rad_px_x;
+        let inv_ry = 1.0 / rad_px_y;
+        let gw = self.grid_w;
+
+        for r in r0..=r1 {
+            let dyp = (r as f32 - fr) * inv_ry;
+            let row_off = r * gw;
+            for c in c0..=c1 {
+                let dxp = (c as f32 - fc) * inv_rx;
+                let d = (dxp * dxp + dyp * dyp).sqrt();
+                if d > 1.55 {
+                    continue;
+                }
+                let cov = a * (1.0 - sstep(0.32, 1.48, d));
+                let idx = row_off + c;
+                if cov > self.strand_cov[idx] {
+                    self.strand_cov[idx] = cov;
+                    self.strand_dx[idx] = dx * 30.0;
+                    self.strand_dy[idx] = dy * 30.0;
+                    self.strand_kind[idx] = kind;
+                }
+            }
+        }
     }
 
-    fn rasterise(&mut self, pose: &EyePose, config: &EyeConfig, fc: &FrameCtx<'_>) {
+    #[inline]
+    fn aperture_eval(
+        anatomy: AnatomyId,
+        rig: Option<&MasculineRig>,
+        x: f32,
+        pose: &EyePose,
+        params: &AnatomyParams,
+    ) -> ApertureSlice {
+        match anatomy {
+            AnatomyId::Masculine => {
+                if let Some(r) = rig {
+                    masculine_aperture_at(x, r, pose.lid)
+                } else {
+                    ApertureSlice::default()
+                }
+            }
+            AnatomyId::Feminine => feminine_aperture_at(x, pose, params),
+            AnatomyId::Entity => entity_aperture_at(x, pose, params),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rasterise(
+        &mut self,
+        assets: &AnatomyAssets,
+        pose: &EyePose,
+        config: &EyeConfig,
+        params: &AnatomyParams,
+        fc: &FrameCtx,
+        ox: f32,
+        oy: f32,
+        step_x: f32,
+        step_y: f32,
+    ) {
+        // Only clear buffers that are actually read/accumulated for this frame's mode & anatomy.
+        // (`strand_dx`/`strand_dy` are overwritten whenever `a > strand_cov[idx]`.)
         self.strand_cov.fill(0.0);
         self.strand_kind.fill(0);
-        self.vein_cov.fill(0.0);
-        self.vein_dx.fill(0.0);
-        self.vein_dy.fill(0.0);
-        if config.show_spores {
-            self.spore_cov.fill(0.0);
+        if !fc.is_love_clean {
+            self.vein_cov.fill(0.0);
+            if !fc.is_pixel {
+                self.vein_dx.fill(0.0);
+                self.vein_dy.fill(0.0);
+            }
         }
-        self.tear_anchors.clear();
+        if fc.anatomy == AnatomyId::Entity {
+            self.spore_cov.fill(0.0);
+            self.papilla_cov.fill(0.0);
+        }
 
-        let ow = self.ov_w;
-        let oh = self.ov_h;
-        let inv_sx = 1.0 / self.step_x.max(1e-4);
-        let inv_sy = 1.0 / self.step_y.max(1e-4);
-        let scale = self.scale;
-        let cx = self.cx;
-        let cy = self.cy;
-        let ox = self.ox;
-        let oy = self.oy;
+        let gw = self.grid_w;
+        let gh = self.grid_h;
+        let t = pose.time;
+        let f = fc.f;
+        let r_ax = fc.r_ax;
+        let d_ax = fc.d_ax;
         let is_pixel = fc.is_pixel;
 
-        // 1. Scleral capillaries
-        let vein_base = match fc.anatomy {
-            AnatomyId::Entity => 0.22,
-            AnatomyId::Masculine => 0.06,
-            AnatomyId::Feminine => 0.05,
+        // 1. 3D branching scleral capillaries (quiet in neutral, zero in Love/StronglyInLove, vivid in Rage)
+        let vein_strength = if fc.is_love_clean {
+            0.0
+        } else {
+            match fc.anatomy {
+                AnatomyId::Entity => {
+                    (0.22 + pose.profile.vein_flush * 0.72) * clamp(fc.detail, 0.3, 1.6)
+                }
+                AnatomyId::Masculine => {
+                    let rage_b = (pose.profile.vein_flush - 0.65).max(0.0) * 1.1;
+                    (0.06 + pose.profile.vein_flush * 0.62 + rage_b)
+                        * clamp(params.capillaries * fc.detail, 0.0, 1.8)
+                }
+                AnatomyId::Feminine => {
+                    let rage_b = (pose.profile.vein_flush - 0.65).max(0.0) * 1.35;
+                    let cap_mul = (params.capillaries * 0.62).max(if params.capillaries > 0.05 {
+                        rage_b
+                    } else {
+                        0.0
+                    });
+                    (0.14 + pose.profile.vein_flush * 0.95) * cap_mul
+                }
+            }
         };
-        let vein_strength =
-            (vein_base + pose.profile.vein_flush * 0.68) * clamp(fc.detail, 0.3, 1.6);
-        if pose.lid > 0.04 && vein_strength > 0.05 {
-            for v in &self.tables.veins {
-                let mut prev_x = 0.0;
-                let mut prev_y = 0.0;
+
+        if pose.lid > 0.04 && vein_strength > 0.04 {
+            let r_sphere = if fc.anatomy == AnatomyId::Feminine {
+                1.24
+            } else {
+                1.20
+            };
+            let r_sq = r_sphere * r_sphere;
+            let steps = if is_pixel { 9 } else { 6 };
+            for v in &assets.veins {
+                let mut prev = [0.0f32; 2];
                 let mut has_prev = false;
                 for &[lx, ly] in &v.pts {
-                    let z = (1.44 - lx * lx - ly * ly).max(0.02).sqrt();
-                    let wx = fc.r_ax[0] * lx + fc.d_ax[0] * ly + fc.f[0] * z;
-                    let wy = fc.r_ax[1] * lx + fc.d_ax[1] * ly + fc.f[1] * z + fc.iris_y_off;
+                    let z = (r_sq - lx * lx - ly * ly).max(0.02).sqrt();
+                    let wx = r_ax[0] * lx + d_ax[0] * ly + f[0] * z;
+                    let wy = r_ax[1] * lx
+                        + d_ax[1] * ly
+                        + f[1] * z
+                        + if fc.anatomy == AnatomyId::Masculine {
+                            fc.iris_y_off
+                        } else {
+                            0.0
+                        };
                     if has_prev {
-                        let dx = wx - prev_x;
-                        let dy = wy - prev_y;
-                        for s in 0..=6 {
-                            let u = s as f32 / 6.0;
-                            let x = lerp(prev_x, wx, u);
-                            let y = lerp(prev_y, wy, u);
-                            let c = ((cx + x * scale - ox) * inv_sx - 0.5).round() as isize;
-                            let r = ((cy + y * scale - oy) * inv_sy - 0.5).round() as isize;
-                            if c >= 0 && r >= 0 && (c as usize) < ow && (r as usize) < oh {
-                                let idx = r as usize * ow + c as usize;
-                                self.vein_cov[idx] += v.w * vein_strength * 0.42;
+                        let dx = wx - prev[0];
+                        let dy = wy - prev[1];
+                        for s in 0..=steps {
+                            let u = s as f32 / steps as f32;
+                            let x = lerp(prev[0], wx, u);
+                            let y = lerp(prev[1], wy, u);
+                            let c =
+                                ((self.cx + x * self.scale - ox) / step_x - 0.5).round() as isize;
+                            let r =
+                                ((self.cy + y * self.scale - oy) / step_y - 0.5).round() as isize;
+                            if c >= 0 && r >= 0 && c < gw as isize && r < gh as isize {
+                                let idx = r as usize * gw + c as usize;
+                                self.vein_cov[idx] += v.w * vein_strength * 0.38;
                                 self.vein_dx[idx] += dx * 20.0;
                                 self.vein_dy[idx] += dy * 20.0;
                             }
                         }
                     }
-                    prev_x = wx;
-                    prev_y = wy;
+                    prev = [wx, wy];
                     has_prev = true;
                 }
             }
         }
 
-        let t = pose.time;
-        let params = fc.params;
-
+        // 2. Profile-specific strands (Entity cilia/filaments, Masculine lashes, Feminine feathered clusters)
         match fc.anatomy {
             AnatomyId::Entity => {
+                let mut max_mr = 1.0f32;
                 for (i, slot) in self.mantle_lut.iter_mut().enumerate() {
-                    *slot =
+                    let r =
                         mantle_outer_radius((i as f32 / MANTLE_LUT_N as f32) * TAU, pose, params);
+                    *slot = r;
+                    if r > max_mr {
+                        max_mr = r;
+                    }
                 }
-                for (i, pa) in self.tables.papillae.iter().enumerate() {
+                self.max_mantle_r = max_mr * 1.02;
+                if self.papilla_xy.len() < assets.papillae.len() {
+                    self.papilla_xy.resize(assets.papillae.len(), [0.0; 2]);
+                }
+                let inv_scale_p = 1.0 / self.scale.max(1.0);
+                for (i, pa) in assets.papillae.iter().enumerate() {
                     let mr = self.sample_mantle_r(pa.theta) * pa.u;
-                    self.papilla_x[i] = pa.theta.cos() * mr;
-                    self.papilla_y[i] = pa.theta.sin() * mr;
+                    let (st, ct) = pa.theta.fsin_cos();
+                    let px = ct * mr;
+                    let py = st * mr;
+                    self.papilla_xy[i] = [px, py];
+                    // Pre-stamp each papilla into `papilla_cov` (O(34 * r_px^2) instead of O(34 * W * H))
+                    let pr = pa.r * 1.2;
+                    let c0 = (((self.cx + (px - pr) * self.scale - ox) / step_x - 0.5).floor() as isize).max(0) as usize;
+                    let c1 = (((self.cx + (px + pr) * self.scale - ox) / step_x - 0.5).ceil() as isize).min(gw as isize - 1);
+                    let r0 = (((self.cy + (py - pr) * self.scale - oy) / step_y - 0.5).floor() as isize).max(0) as usize;
+                    let r1 = (((self.cy + (py + pr) * self.scale - oy) / step_y - 0.5).ceil() as isize).min(gh as isize - 1);
+                    if c1 >= 0 && r1 >= 0 {
+                        let inv_r = 1.0 / pa.r;
+                        let pr2 = pr * pr;
+                        for rr in r0..=(r1 as usize) {
+                            let wy = (oy + (rr as f32 + 0.5) * step_y - self.cy) * inv_scale_p;
+                            let dy = wy - py;
+                            let dy2 = dy * dy;
+                            if dy2 >= pr2 { continue; }
+                            let row_off = rr * gw;
+                            for cc in c0..=(c1 as usize) {
+                                let wx = (ox + (cc as f32 + 0.5) * step_x - self.cx) * inv_scale_p;
+                                let dx = wx - px;
+                                let d2 = dx * dx + dy2;
+                                if d2 < pr2 {
+                                    let pd = d2.sqrt() * inv_r;
+                                    let v = (1.0 - sstep(0.20, 1.15, pd)) * pa.bright;
+                                    let slot = &mut self.papilla_cov[row_off + cc];
+                                    if v > *slot { *slot = v; }
+                                }
+                            }
+                        }
+                    }
                 }
-
-                if config.show_filaments && params.lash_density > 0.05 {
+                if config.show_filaments {
                     let flare = clamp(pose.profile.cilia_flare, 0.0, 1.35);
                     let inert_x = clamp(-pose.vel_yaw * 0.04, -0.14, 0.14);
                     let inert_y = clamp(-pose.vel_pitch * 0.04, -0.12, 0.12);
-                    let skip = if params.lash_density < 0.7 { 2 } else { 1 };
-                    let c_steps = if is_pixel { 16 } else { 10 };
-                    for idx_c in (0..self.tables.cilia.len()).step_by(skip) {
-                        let ci = self.tables.cilia[idx_c];
+                    let c_steps = if is_pixel { 14 } else { 10 };
+                    for ci in &assets.cilia {
                         let mr = self.sample_mantle_r(ci.theta);
-                        let ca = ci.theta.cos();
-                        let sa = ci.theta.sin();
+                        let (sa, ca) = ci.theta.fsin_cos();
                         let rx = ca * mr * 0.97;
                         let ry = sa * mr * 0.97;
-                        let len = ci.len * params.lash_length * (0.72 + flare * 0.68);
-                        if len < 0.01 {
-                            continue;
-                        }
-                        let sway = (t * (1.2 + flare * 1.4) + ci.theta * 7.0).sin() * 0.14;
+                        let len = ci.len * (0.72 + flare * 0.68);
+                        let sway = (t * (1.2 + flare * 1.4) + ci.theta * 7.0).fsin() * 0.14;
                         let dir_a = ci.theta + ci.bend * (1.0 - flare * 0.45) + sway;
-                        let ux = dir_a.cos();
-                        let uy = dir_a.sin();
-                        let mut px = rx;
-                        let mut py = ry;
+                        let (uy, ux) = dir_a.fsin_cos();
+                        let (mut px, mut py) = (rx, ry);
                         for s in 1..=c_steps {
                             let u = s as f32 / c_steps as f32;
                             let bend = u * u * ci.bend * 0.045;
                             let x = rx + ux * len * u - sa * bend + inert_x * u * 0.28;
                             let y = ry + uy * len * u + ca * bend + inert_y * u * 0.28;
                             let a = ci.weight * (1.0 - u * 0.78);
-                            stamp_thin(
-                                &mut self.strand_cov,
-                                &mut self.strand_dx,
-                                &mut self.strand_dy,
-                                &mut self.strand_kind,
-                                ow,
-                                oh,
-                                cx,
-                                cy,
-                                ox,
-                                oy,
-                                scale,
-                                inv_sx,
-                                inv_sy,
-                                x,
-                                y,
-                                a,
-                                x - px,
-                                y - py,
-                                1,
-                            );
+                            self.stamp_thin(x, y, ox, oy, step_x, step_y, a, x - px, y - py, 1);
                             px = x;
                             py = y;
                         }
                     }
-
                     let f_steps = if is_pixel { 34 } else { 24 };
-                    for &fi in &self.tables.filaments {
+                    for fi in &assets.filaments {
                         let mr = self.sample_mantle_r(fi.theta) * 0.98;
-                        let ca = fi.theta.cos();
-                        let sa = fi.theta.sin();
+                        let (sa, ca) = fi.theta.fsin_cos();
                         let rx = ca * mr;
                         let ry = sa * mr;
                         let len = fi.len
-                            * (0.45 + 0.55 * params.lash_length)
-                            * (0.85 + flare * 0.4 + pose.breath * 0.05);
-                        let mut px = rx;
-                        let mut py = ry;
+                            * params.filament_length
+                            * (0.85 + flare * 0.40 + pose.breath * 0.05);
+                        let (mut px, mut py) = (rx, ry);
                         for s in 1..=f_steps {
                             let u = s as f32 / f_steps as f32;
                             let wave =
-                                (t * fi.freq + fi.phase - u * 3.6).sin() * (0.04 + u * 0.085);
+                                (t * fi.freq + fi.phase - u * 3.6).fsin() * (0.04 + u * 0.085);
                             let arc = fi.curve * u * u * 0.26;
                             let perp = wave + arc;
                             let x = rx + ca * len * u - sa * perp + inert_x * u * u * 1.05;
                             let y = ry + sa * len * u + ca * perp + inert_y * u * u * 1.05;
-                            let a = fi.weight * (1.0 - u * 0.88).powf(1.05);
-                            stamp_thin(
-                                &mut self.strand_cov,
-                                &mut self.strand_dx,
-                                &mut self.strand_dy,
-                                &mut self.strand_kind,
-                                ow,
-                                oh,
-                                cx,
-                                cy,
-                                ox,
-                                oy,
-                                scale,
-                                inv_sx,
-                                inv_sy,
-                                x,
-                                y,
-                                a,
-                                x - px,
-                                y - py,
-                                2,
-                            );
+                            let a = fi.weight * (1.0 - u * 0.88).fpow(1.05);
+                            self.stamp_thin(x, y, ox, oy, step_x, step_y, a, x - px, y - py, 2);
                             px = x;
                             py = y;
                         }
@@ -516,31 +692,28 @@ impl EyeRenderer {
                 }
             }
             AnatomyId::Masculine => {
-                // Verbatim `second-best-eye/` Masculine lash rasterization
+                // Exact `second-best-eye/` crisp tapered masculine eyelashes
                 if let Some(rig) = fc.rig {
                     let len_mul = params.lash_length;
                     let dens = clamp(params.lash_density, 0.0, 1.5);
                     if len_mul > 0.02 && dens > 0.02 {
                         let open_factor = sstep(0.08, 0.56, pose.lid);
-                        let steps = if is_pixel { 34 } else { 18 };
-                        let px_per_world = scale * inv_sy;
-                        let world_thick_base = 0.015 * (0.75 + 0.25 * dens);
-                        let aspect = self.step_x * inv_sy;
-                        for (i, &la) in self.tables.lashes_masc.iter().enumerate() {
-                            if dens < 0.92 && (((i * 7) % 10) as f32 / 10.0) > dens {
+                        let steps = if is_pixel { 28 } else { 14 };
+                        let world_thick_base = 0.014 * (0.75 + 0.25 * dens);
+                        for (i, la) in assets.masc_lashes.iter().enumerate() {
+                            if dens < 0.92 && ((i * 7) % 10) as f32 * 0.1 > dens {
                                 continue;
                             }
                             let s0 = la.t;
-                            let (rx, ry) = if la.upper {
-                                (
-                                    eval_cubic(rig.u0.x, rig.u1.x, rig.u2.x, rig.u3.x, s0),
-                                    eval_cubic(rig.u0.y, rig.u1.y, rig.u2.y, rig.u3.y, s0) - 0.016,
-                                )
+                            let rx = if la.upper {
+                                eval_cubic(rig.u0.x, rig.u1.x, rig.u2.x, rig.u3.x, s0)
                             } else {
-                                (
-                                    eval_cubic(rig.l0.x, rig.l1.x, rig.l2.x, rig.l3.x, s0),
-                                    eval_cubic(rig.l0.y, rig.l1.y, rig.l2.y, rig.l3.y, s0) + 0.014,
-                                )
+                                eval_cubic(rig.l0.x, rig.l1.x, rig.l2.x, rig.l3.x, s0)
+                            };
+                            let ry = if la.upper {
+                                eval_cubic(rig.u0.y, rig.u1.y, rig.u2.y, rig.u3.y, s0) - 0.016
+                            } else {
+                                eval_cubic(rig.l0.y, rig.l1.y, rig.l2.y, rig.l3.y, s0) + 0.014
                             };
                             let base_dir = if la.upper {
                                 -PI * 0.5 + la.angle
@@ -563,8 +736,7 @@ impl EyeRenderer {
                             if len < 0.01 {
                                 continue;
                             }
-                            let ux = ang.cos();
-                            let uy = ang.sin();
+                            let (uy, ux) = ang.fsin_cos();
                             let sweep_x = if la.upper {
                                 lerp(-0.18, 0.58, la.t)
                             } else {
@@ -575,47 +747,36 @@ impl EyeRenderer {
                             } else {
                                 0.0
                             };
-                            let mut px = rx;
-                            let mut py = ry;
+                            let (mut px, mut py) = (rx, ry);
                             for s in 1..=steps {
                                 let u = s as f32 / steps as f32;
                                 let curve = u * u * len * 0.62;
                                 let x = rx + ux * len * u + sweep_x * curve;
                                 let y = ry + uy * len * u + sweep_y * curve;
-                                let width_taper = (1.0 - u).powf(1.55);
-                                let alpha_taper = (1.0 - u * 0.88).powf(0.72);
+                                let width_taper = (1.0 - u).fpow(1.55);
+                                let alpha_taper = (1.0 - u * 0.88).fpow(0.72);
                                 let alpha = clamp(
                                     la.cluster * alpha_taper * if la.upper { 1.0 } else { 0.72 },
                                     0.0,
                                     1.0,
                                 );
-                                let rad_px = (world_thick_base
+                                let hw = world_thick_base
                                     * la.thick
                                     * width_taper
-                                    * px_per_world
-                                    * if la.upper { 1.0 } else { 0.62 })
-                                .max(if is_pixel { 0.36 } else { 0.48 });
-                                stamp_soft_lash_v2(
-                                    &mut self.strand_cov,
-                                    &mut self.strand_dx,
-                                    &mut self.strand_dy,
-                                    &mut self.strand_kind,
-                                    ow,
-                                    oh,
-                                    cx,
-                                    cy,
-                                    ox,
-                                    oy,
-                                    scale,
-                                    inv_sx,
-                                    inv_sy,
-                                    aspect,
+                                    * if la.upper { 1.0 } else { 0.62 };
+                                self.stamp_strand_aa(
                                     x,
                                     y,
+                                    ox,
+                                    oy,
+                                    step_x,
+                                    step_y,
+                                    hw,
                                     alpha,
                                     x - px,
                                     y - py,
-                                    rad_px,
+                                    3,
+                                    is_pixel,
                                 );
                                 px = x;
                                 py = y;
@@ -625,9 +786,9 @@ impl EyeRenderer {
                 }
             }
             AnatomyId::Feminine => {
-                // Verbatim `3d-best-eye/` Feminine 11×5 feathered lash rasterization
+                // Exact `3d-best-eye/` 11×5 upper + 8×2 lower feathered lash clusters
                 let density = clamp(params.lash_density, 0.0, 1.6);
-                let len_scale = clamp(params.lash_length, 0.15, 1.8);
+                let len_scale = clamp(params.lash_length, 0.0, 1.8);
                 let curl_scale = clamp(params.lash_curl, 0.0, 1.6);
                 let lid = clamp(pose.lid, 0.0, 1.0);
                 if density > 0.05 && len_scale > 0.15 {
@@ -635,7 +796,7 @@ impl EyeRenderer {
                     let span = ref_ap.right_x - ref_ap.left_x;
                     let thick_boost = lerp(0.75, 1.18, clamp(density / 1.3, 0.0, 1.0))
                         * (0.75 + 0.25 * params.eyeliner_weight);
-                    for (i, &la) in self.tables.lashes_fem.iter().enumerate() {
+                    for (i, la) in assets.fem_lashes.iter().enumerate() {
                         if density < 0.75 && la.tier == 1 && i % 2 == 1 {
                             continue;
                         }
@@ -673,48 +834,39 @@ impl EyeRenderer {
                         } else {
                             ((len * 45.0).round() as usize).max(7)
                         };
-                        let mut px = rx;
-                        let mut py = ry;
-                        let kind = if la.upper { 3u8 } else { 4u8 };
+                        let (mut px, mut py) = (rx, ry);
+                        let fan_sign = if la.fan >= 0.0 { 0.85 } else { -0.85 };
+                        let dl = len / steps as f32;
                         for s in 1..=steps {
                             let u = s as f32 / steps as f32;
-                            let fan_sign = if la.fan >= 0.0 { 0.85 } else { -0.85 };
                             let ang =
                                 base_angle + la.curl * curl_scale * curl_dir * u * u * fan_sign;
                             let lift_y = if la.upper && curl_dir > 0.0 {
-                                -(u * PI * 0.85).sin() * la.curl * curl_scale * 0.022
+                                -(u * PI * 0.85).fsin() * la.curl * curl_scale * 0.022 / steps as f32
+                                    * 2.2
                             } else {
                                 0.0
                             };
-                            let x = px + ang.cos() * (len / steps as f32);
-                            let y =
-                                py + ang.sin() * (len / steps as f32) + lift_y / steps as f32 * 2.2;
-                            let taper = (1.0 - u).powf(1.28);
+                            let (sa_l, ca_l) = ang.fsin_cos();
+                            let x = px + ca_l * dl;
+                            let y = py + sa_l * dl + lift_y;
+                            let taper = (1.0 - u).fpow(1.28);
                             let hw = la.width * thick_boost * (0.14 + 0.86 * taper);
                             let a = la.weight
-                                * (0.18 + 0.82 * (1.0 - u).powf(0.92))
+                                * (0.18 + 0.82 * (1.0 - u).fpow(0.92))
                                 * clamp(density, 0.5, 1.15);
-                            stamp_strand_aa_v3(
-                                &mut self.strand_cov,
-                                &mut self.strand_dx,
-                                &mut self.strand_dy,
-                                &mut self.strand_kind,
-                                ow,
-                                oh,
-                                cx,
-                                cy,
-                                ox,
-                                oy,
-                                scale,
-                                inv_sx,
-                                inv_sy,
+                            self.stamp_strand_aa(
                                 x,
                                 y,
+                                ox,
+                                oy,
+                                step_x,
+                                step_y,
                                 hw,
                                 a,
                                 x - px,
                                 y - py,
-                                kind,
+                                if la.upper { 3 } else { 4 },
                                 is_pixel,
                             );
                             px = x;
@@ -725,728 +877,282 @@ impl EyeRenderer {
             }
         }
 
-        // 4. Drifting ambient spores (Entity always, subtle dust for Masculine)
-        if config.show_spores && !matches!(fc.anatomy, AnatomyId::Feminine) {
-            let count = if fc.anatomy == AnatomyId::Entity {
-                self.tables.spores.len()
-            } else {
-                22
-            };
-            for sp in &self.tables.spores[..count] {
-                let sx = sp.x + (t * 0.28 + sp.phase).sin() * 0.24 + sp.vx * (t * 0.13).sin();
-                let sy = sp.y + (t * 0.23 + sp.phase * 1.3).cos() * 0.18 + sp.vy * (t * 0.11).cos();
-                let c = ((cx + sx * scale - ox) * inv_sx - 0.5).round() as isize;
-                let r = ((cy + sy * scale - oy) * inv_sy - 0.5).round() as isize;
-                if c >= 0 && r >= 0 && (c as usize) < ow && (r as usize) < oh {
-                    let twinkle = 0.45 + 0.55 * (t * 1.4 + sp.phase).sin();
-                    let val = sp.size * twinkle;
-                    let idx = r as usize * ow + c as usize;
-                    if val > self.spore_cov[idx] {
-                        self.spore_cov[idx] = val;
-                    }
+        // 3. Ambient drifting spores (Entity)
+        if config.show_spores && fc.anatomy == AnatomyId::Entity {
+            for sp in &assets.spores {
+                let sx = sp.x + (t * 0.28 + sp.phase).fsin() * 0.24 + sp.vx * (t * 0.13).fsin();
+                let sy = sp.y + (t * 0.23 + sp.phase * 1.3).fcos() * 0.18 + sp.vy * (t * 0.11).fcos();
+                let c = ((self.cx + sx * self.scale - ox) / step_x).floor() as isize;
+                let r = ((self.cy + sy * self.scale - oy) / step_y).floor() as isize;
+                if c >= 0 && r >= 0 && c < gw as isize && r < gh as isize {
+                    let twinkle = 0.45 + 0.55 * (t * 1.1 + sp.phase * 2.1).fsin();
+                    let idx = r as usize * gw + c as usize;
+                    self.spore_cov[idx] = self.spore_cov[idx].max(sp.size * twinkle);
                 }
             }
         }
 
-        // 5. Build falling teardrop anchors
-        for td in &pose.tears {
-            let swell = clamp(td.cling, 0.2, 1.0);
-            let rx = td.radius * (0.45 + 0.55 * swell);
-            let ry = rx * if td.detached { 1.38 } else { 1.08 };
-            self.tear_anchors.push(TearAnchor {
-                ax: td.origin_x,
-                ay: td.origin_y,
-                cx: td.x,
-                cy: td.origin_y + td.drop_y,
-                rx,
-                ry,
-                swell,
-                alpha: td.alpha,
-            });
-        }
-    }
-
-    pub fn shade(
-        &mut self,
-        cols: usize,
-        rows: usize,
-        view: RenderView,
-        pose: &EyePose,
-        config: &EyeConfig,
-    ) {
-        let is_pixel = matches!(config.render_mode, RenderModeId::Pixel);
-        let (pix_w, pix_h, step_x, step_y) = if is_pixel {
-            match config.pixel_mode {
-                PixelSubMode::HalfBlock => (cols, rows * 2, view.cell_w, view.cell_h * 0.5),
-                PixelSubMode::Hd => (cols, rows, view.cell_w, view.cell_h),
-            }
-        } else {
-            (cols, rows, view.cell_w, view.cell_h)
-        };
-
-        self.ensure(cols, rows, pix_w, pix_h, is_pixel);
-        self.last_was_pixel = is_pixel;
-        self.step_x = step_x;
-        self.step_y = step_y;
-
-        let anatomy = config.anatomy;
-        let params = config.params();
-
-        // Exact framing per source project
-        match anatomy {
-            AnatomyId::Masculine => {
-                // Verbatim `second-best-eye/` Masculine framing
-                self.scale = (view.w / 4.28)
-                    .min(view.h / if params.brow_visible { 2.72 } else { 2.38 })
-                    * view.zoom;
-                self.cx = view.w * 0.5 + pose.tremor_x * self.scale * 0.4;
-                self.cy = view.h * if params.brow_visible { 0.54 } else { 0.505 }
-                    + pose.tremor_y * self.scale * 0.4
-                    + pose.breath * 2.0;
-            }
-            AnatomyId::Feminine => {
-                // Verbatim `3d-best-eye/` Feminine framing
-                self.scale = (view.w / 3.72).min(view.h / 2.38) * view.zoom;
-                self.cx = view.w * 0.5
-                    + pose.tremor_x * self.scale * 0.45
-                    + (pose.time * 0.37).sin() * 2.2 * 0.45;
-                self.cy = view.h * 0.5
-                    + self.scale * 0.08
-                    + pose.tremor_y * self.scale * 0.45
-                    + pose.breath * 3.6 * 0.45;
-            }
-            AnatomyId::Entity => {
-                self.scale = (view.w / 4.25).min(view.h / 2.68) * view.zoom;
-                self.cx = view.w * 0.5
-                    + pose.tremor_x * self.scale * 0.45
-                    + (pose.time * 0.37).sin() * 2.4;
-                self.cy = view.h * 0.5 + pose.tremor_y * self.scale * 0.45 + pose.breath * 4.2;
-            }
-        }
-
-        self.ox = (view.w - cols as f32 * view.cell_w) * 0.5;
-        self.oy = (view.h - rows as f32 * view.cell_h) * 0.5;
-
-        let iris = get_iris(config.iris_idx);
-        let org = get_organism(config.organism_idx);
-        let skin = resolve_skin(
-            config.skin_idx,
-            &config.skin_adjust,
-            config.lash_color_idx,
-            config.use_custom_lash,
-            config.custom_lash,
-        );
-        let void_bg = resolve_void_bg(config);
-        let has_halo = !config.use_custom_bg && config.backdrop_idx == 6;
-        self.last_void_bg = [void_bg[0] as u8, void_bg[1] as u8, void_bg[2] as u8];
-        self.last_has_halo = has_halo;
-        self.last_cell_h = view.cell_h;
-        self.halfblock_dirty = false;
-
-        let (sy, cy_a) = pose.yaw.sin_cos();
-        let (sp, cp) = pose.pitch.sin_cos();
-        let f: Rgb = [sy * cp, sp, cy_a * cp];
-        let r_ax: Rgb = [cy_a, 0.0, -sy];
-        let d_ax: Rgb = [
-            f[1] * r_ax[2] - f[2] * r_ax[1],
-            f[2] * r_ax[0] - f[0] * r_ax[2],
-            f[0] * r_ax[1] - f[1] * r_ax[0],
-        ];
-
-        let rig = if anatomy == AnatomyId::Masculine {
-            Some(build_masculine_rig(params, pose))
-        } else {
-            None
-        };
-
-        let inv_scale = 1.0 / self.scale.max(1e-4);
-        let cell_world_x = step_x * inv_scale;
-        let cell_world_y = step_y * inv_scale;
-        let aa = cell_world_x.max(cell_world_y);
-
-        let (iris_r, iris_oval, iris_y_off) = match anatomy {
-            AnatomyId::Masculine => {
-                let r = rig.unwrap();
-                (r.iris_r, r.iris_oval, r.iris_y_offset)
-            }
-            AnatomyId::Feminine => (
-                IRIS_R_FEM * params.iris_size,
-                params.iris_oval,
-                IRIS_OFFSET_Y_FEM,
-            ),
-            AnatomyId::Entity => (IRIS_R_ENTITY * params.iris_size, params.iris_oval, 0.0),
-        };
-
-        let fc = FrameCtx {
-            anatomy,
-            is_pixel,
-            rig,
-            params,
-            iris,
-            org,
-            skin,
-            void_bg,
-            has_halo,
-            f,
-            r_ax,
-            d_ax,
-            cell_world_y,
-            aa,
-            edge_band: (aa * 1.15).max(0.028),
-            refl: clamp(config.reflections, 0.0, 2.0),
-            detail: clamp(config.detail, 0.25, 1.8),
-            iris_r,
-            iris_oval,
-            iris_y_off,
-        };
-
-        self.rasterise(pose, config, &fc);
-
-        // Precompute per-column world x and aperture slices once
-        let ow = self.ov_w;
-        for c in 0..ow {
-            let x = (self.ox + (c as f32 + 0.5) * step_x - self.cx) * inv_scale;
-            self.col_x[c] = x;
-            self.col_ap[c] = match anatomy {
-                AnatomyId::Masculine => masculine_aperture_at(x, fc.rig.as_ref().unwrap(), pose),
-                AnatomyId::Feminine => feminine_aperture_at(x, pose, params),
-                AnatomyId::Entity => entity_aperture_at(x, pose, params),
-            };
-        }
-
-        let bright = config.brightness;
-        let contr = config.contrast;
-        let sat = config.saturation;
-        let color_mode = config.color_mode;
-        let exposure = pose.exposure;
-        let default_grade = (bright - 1.0).abs() <= 0.004
-            && (contr - 1.0).abs() <= 0.004
-            && (sat - 1.0).abs() <= 0.004;
-        let is_truecolor = matches!(color_mode, ColorModeId::TrueColor);
-
-        if is_pixel {
-            let pw = pix_w;
-            let ph = pix_h;
-            self.rgba_w = pw;
-            self.rgba_h = ph;
-            let has_spores = config.show_spores;
-            let vr = void_bg[0] as u8;
-            let vg = void_bg[1] as u8;
-            let vb = void_bg[2] as u8;
-
-            for sr in 0..ph {
-                let y = (self.oy + (sr as f32 + 0.5) * step_y - self.cy) * inv_scale;
-                let row_off = sr * pw;
-                // Coarse row-level void rejection (strictly outside max anatomy envelope)
-                let y_outside = match anatomy {
-                    AnatomyId::Feminine => y < -1.52 || y > 1.18,
-                    AnatomyId::Masculine => y < -1.85 || y > 1.15,
-                    AnatomyId::Entity => y.abs() > 2.45,
-                };
-                if y_outside && !fc.has_halo && !has_spores && self.tear_anchors.is_empty() {
-                    let mut all_clear = true;
-                    for c in 0..pw {
-                        if self.strand_cov[row_off + c] > 0.02 {
-                            all_clear = false;
-                            break;
-                        }
-                    }
-                    if all_clear {
-                        self.pixel_reg[row_off..row_off + pw].fill(0);
-                        for c in 0..pw {
-                            let o = (row_off + c) * 3;
-                            self.pixel_rgb[o] = vr;
-                            self.pixel_rgb[o + 1] = vg;
-                            self.pixel_rgb[o + 2] = vb;
-                        }
-                        continue;
-                    }
-                }
-                for c in 0..pw {
-                    let si = row_off + c;
-                    let x = self.col_x[c];
-                    let ap = self.col_ap[c];
-                    let mut out = self.sample_point(x, y, si, &ap, pose, config, &fc);
-                    let o = si * 3;
-                    self.pixel_reg[si] = out.reg as u8;
-
-                    if matches!(out.reg, CellRegion::Void) && !out.is_body {
-                        if fc.has_halo {
-                            let bg = Self::halo_bg(x, y, void_bg);
-                            self.pixel_rgb[o] = bg[0] as u8;
-                            self.pixel_rgb[o + 1] = bg[1] as u8;
-                            self.pixel_rgb[o + 2] = bg[2] as u8;
-                        } else {
-                            self.pixel_rgb[o] = vr;
-                            self.pixel_rgb[o + 1] = vg;
-                            self.pixel_rgb[o + 2] = vb;
-                        }
-                        continue;
-                    }
-
-                    let bg = if fc.has_halo {
-                        Self::halo_bg(x, y, void_bg)
-                    } else {
-                        void_bg
-                    };
-
-                    if anatomy == AnatomyId::Feminine {
-                        scale_rgb(&mut out.rgb, exposure);
-                        let graded = if default_grade {
-                            [
-                                clamp(out.rgb[0], 0.0, 255.0),
-                                clamp(out.rgb[1], 0.0, 255.0),
-                                clamp(out.rgb[2], 0.0, 255.0),
-                            ]
-                        } else {
-                            apply_color_grade(out.rgb, bright, contr, sat)
-                        };
-                        let mapped = if is_truecolor {
-                            graded
-                        } else {
-                            transform_color(
-                                graded[0], graded[1], graded[2], color_mode, out.reg, c, sr, false,
-                            )
-                            .0
-                        };
-                        let a = clamp(out.alpha, 0.0, 1.0);
-                        if fc.has_halo {
-                            self.pixel_rgb[o] = clamp(lerp(bg[0], mapped[0], a), 0.0, 255.0) as u8;
-                            self.pixel_rgb[o + 1] =
-                                clamp(lerp(bg[1], mapped[1], a), 0.0, 255.0) as u8;
-                            self.pixel_rgb[o + 2] =
-                                clamp(lerp(bg[2], mapped[2], a), 0.0, 255.0) as u8;
-                        } else {
-                            self.pixel_rgb[o] = clamp(mapped[0], 0.0, 255.0) as u8;
-                            self.pixel_rgb[o + 1] = clamp(mapped[1], 0.0, 255.0) as u8;
-                            self.pixel_rgb[o + 2] = clamp(mapped[2], 0.0, 255.0) as u8;
-                        }
-                    } else {
-                        let a = clamp(out.alpha, 0.0, 1.0);
-                        let unpre = if out.is_body
-                            && anatomy == AnatomyId::Masculine
-                            && !matches!(out.reg, CellRegion::Tear)
-                            && a > 0.04
-                            && a < 0.99
-                        {
-                            1.0 / pow_unit(a, 0.92)
-                        } else {
-                            1.0
-                        };
-                        let sc = unpre * exposure;
-                        let raw_rgb = [out.rgb[0] * sc, out.rgb[1] * sc, out.rgb[2] * sc];
-                        let graded = if default_grade {
-                            [
-                                clamp(raw_rgb[0], 0.0, 255.0),
-                                clamp(raw_rgb[1], 0.0, 255.0),
-                                clamp(raw_rgb[2], 0.0, 255.0),
-                            ]
-                        } else {
-                            apply_color_grade(raw_rgb, bright, contr, sat)
-                        };
-                        let mapped = if is_truecolor {
-                            graded
-                        } else {
-                            transform_color(
-                                graded[0], graded[1], graded[2], color_mode, out.reg, c, sr, false,
-                            )
-                            .0
-                        };
-                        self.pixel_rgb[o] = clamp(lerp(bg[0], mapped[0], a), 0.0, 255.0) as u8;
-                        self.pixel_rgb[o + 1] = clamp(lerp(bg[1], mapped[1], a), 0.0, 255.0) as u8;
-                        self.pixel_rgb[o + 2] = clamp(lerp(bg[2], mapped[2], a), 0.0, 255.0) as u8;
-                    }
-                }
-            }
-
-            // Fused edge-aware AA + ordered Bayer dithering (strictly skipped on Void pixels!)
-            // directly into the RGBA output buffer — eliminates the redundant double `memcpy`.
-            let do_aa = config.pixel_aa && pw > 4 && ph > 4;
-            let do_dither = config.pixel_dither;
-            let has_halo_flag = fc.has_halo;
-            let row_stride3 = pw * 3;
-            for y in 0..ph {
-                let row_off = y * pw;
-                let inner_y = do_aa && y > 0 && y < ph - 1;
-                for x in 0..pw {
-                    let si = row_off + x;
-                    let reg = self.pixel_reg[si];
-                    let o = si * 3;
-                    let s4 = si * 4;
-                    let mut rr = self.pixel_rgb[o] as f32;
-                    let mut gg = self.pixel_rgb[o + 1] as f32;
-                    let mut bb = self.pixel_rgb[o + 2] as f32;
-
-                    if reg == CellRegion::Void as u8 {
-                        if do_dither && has_halo_flag {
-                            let d = (bayer4(x, y) - 0.5) * 4.0;
-                            self.rgba[s4] = clamp(rr + d, 0.0, 255.0) as u8;
-                            self.rgba[s4 + 1] = clamp(gg + d, 0.0, 255.0) as u8;
-                            self.rgba[s4 + 2] = clamp(bb + d, 0.0, 255.0) as u8;
-                        } else {
-                            self.rgba[s4] = self.pixel_rgb[o];
-                            self.rgba[s4 + 1] = self.pixel_rgb[o + 1];
-                            self.rgba[s4 + 2] = self.pixel_rgb[o + 2];
-                        }
-                        self.rgba[s4 + 3] = 255;
-                        continue;
-                    }
-
-                    if inner_y
-                        && x > 0
-                        && x < pw - 1
-                        && reg != CellRegion::Catchlight as u8
-                        && reg != CellRegion::Tear as u8
-                    {
-                        let l = o - 3;
-                        let r = o + 3;
-                        let u = o - row_stride3;
-                        let d = o + row_stride3;
-                        let cr = self.pixel_rgb[o] as i32;
-                        let cg = self.pixel_rgb[o + 1] as i32;
-                        let cb = self.pixel_rgb[o + 2] as i32;
-                        let dl = (cr - self.pixel_rgb[l] as i32).abs()
-                            + (cg - self.pixel_rgb[l + 1] as i32).abs()
-                            + (cb - self.pixel_rgb[l + 2] as i32).abs();
-                        let dr = (cr - self.pixel_rgb[r] as i32).abs()
-                            + (cg - self.pixel_rgb[r + 1] as i32).abs()
-                            + (cb - self.pixel_rgb[r + 2] as i32).abs();
-                        let du = (cr - self.pixel_rgb[u] as i32).abs()
-                            + (cg - self.pixel_rgb[u + 1] as i32).abs()
-                            + (cb - self.pixel_rgb[u + 2] as i32).abs();
-                        let dd = (cr - self.pixel_rgb[d] as i32).abs()
-                            + (cg - self.pixel_rgb[d + 1] as i32).abs()
-                            + (cb - self.pixel_rgb[d + 2] as i32).abs();
-                        let max_diff = dl.max(dr).max(du).max(dd);
-                        if max_diff > 28 && max_diff < 520 {
-                            let w = clamp((max_diff - 28) as f32 * (1.0 / 360.0), 0.0, 0.28);
-                            let ar = (self.pixel_rgb[l] as f32
-                                + self.pixel_rgb[r] as f32
-                                + self.pixel_rgb[u] as f32
-                                + self.pixel_rgb[d] as f32)
-                                * 0.25;
-                            let ag = (self.pixel_rgb[l + 1] as f32
-                                + self.pixel_rgb[r + 1] as f32
-                                + self.pixel_rgb[u + 1] as f32
-                                + self.pixel_rgb[d + 1] as f32)
-                                * 0.25;
-                            let ab = (self.pixel_rgb[l + 2] as f32
-                                + self.pixel_rgb[r + 2] as f32
-                                + self.pixel_rgb[u + 2] as f32
-                                + self.pixel_rgb[d + 2] as f32)
-                                * 0.25;
-                            rr += (ar - rr) * w;
-                            gg += (ag - gg) * w;
-                            bb += (ab - bb) * w;
-                        }
-                    }
-
-                    if do_dither {
-                        let d = (bayer4(x, y) - 0.5) * 4.0;
-                        rr = clamp(rr + d, 0.0, 255.0);
-                        gg = clamp(gg + d, 0.0, 255.0);
-                        bb = clamp(bb + d, 0.0, 255.0);
-                    }
-                    self.rgba[s4] = rr as u8;
-                    self.rgba[s4 + 1] = gg as u8;
-                    self.rgba[s4 + 2] = bb as u8;
-                    self.rgba[s4 + 3] = 255;
-                }
-            }
-
-            // Defer half-block ▀ / ▄ ANSI packing until `export_ansi()` / `export_text()` is called.
-            self.halfblock_dirty = matches!(config.pixel_mode, PixelSubMode::HalfBlock) && ph == rows * 2;
-            return;
-        }
-
-        // ==================== ASCII / SYMBOLIC RENDERING ENGINE ====================
-        let style = config.render_mode;
-        let fill_mode = if matches!(style, RenderModeId::FullColorAscii) {
-            CellFillMode::Solid
-        } else {
-            config.cell_fill
-        };
-        let custom_ramp = &config.custom_glyphs;
-        let custom_inv = config.custom_glyphs_invert;
-        let custom_cnt = config.custom_glyphs_contours;
-
-        for row in 0..rows {
-            let y = (self.oy + (row as f32 + 0.5) * view.cell_h - self.cy) * inv_scale;
-            let row_off = row * cols;
-            for c in 0..cols {
-                let i = row_off + c;
-                let x = self.col_x[c];
-                let ap = self.col_ap[c];
-                let mut out = self.sample_point(x, y, i, &ap, pose, config, &fc);
-                let reg = out.reg;
-                let ch = self.cell_hash[i];
-
-                let adj_lum = clamp(out.lum * bright + (contr - 1.0) * (out.lum - 0.5), 0.0, 1.0);
-                let glyph = pick_glyph(
-                    style,
-                    reg,
-                    adj_lum,
-                    out.edge_mag,
-                    out.dir_x,
-                    out.dir_y,
-                    out.norm_x,
-                    out.norm_y,
-                    c,
-                    row,
-                    ch,
-                    out.contrast,
-                    custom_ramp,
-                    custom_inv,
-                    custom_cnt,
-                );
-                self.chars[i] = glyph;
-                self.region[i] = reg as u8;
-
-                if matches!(reg, CellRegion::Void) || (glyph == b' ' as u32 && out.bg_factor < 0.01)
-                {
-                    self.has_bg[i] = 0;
-                    continue;
-                }
-
-                scale_rgb(&mut out.rgb, exposure);
-                let graded = apply_color_grade(out.rgb, bright, contr, sat);
-                let is_dark_ink = matches!(reg, CellRegion::Lash | CellRegion::Brow);
-                let fg_scale = if is_dark_ink {
-                    if matches!(fill_mode, CellFillMode::Void) {
-                        1.1
-                    } else {
-                        0.9
-                    }
-                } else {
-                    match fill_mode {
-                        CellFillMode::Void => out.fg_boost * 1.24,
-                        CellFillMode::Veil => out.fg_boost * 1.15,
-                        CellFillMode::Solid => {
-                            if matches!(
-                                reg,
-                                CellRegion::Sclera
-                                    | CellRegion::Mantle
-                                    | CellRegion::Lid
-                                    | CellRegion::Skin
-                            ) {
-                                0.78
-                            } else {
-                                1.28
-                            }
-                        }
-                    }
-                };
-                let fg_add = if is_dark_ink {
-                    2.0
-                } else {
-                    match fill_mode {
-                        CellFillMode::Void => 12.0,
-                        CellFillMode::Veil => 7.0,
-                        CellFillMode::Solid => 5.0,
-                    }
-                };
-                let bg_scale = match fill_mode {
-                    CellFillMode::Void => 0.0,
-                    CellFillMode::Veil => out.bg_factor,
-                    CellFillMode::Solid => out.bg_factor * 2.55,
-                };
-
-                let o = i * 3;
-                let (fg_c, _) = transform_color(
-                    graded[0] * fg_scale + fg_add,
-                    graded[1] * fg_scale + fg_add,
-                    graded[2] * fg_scale + fg_add,
-                    color_mode,
-                    reg,
-                    c,
-                    row,
-                    false,
-                );
-                self.fg[o] = clamp(fg_c[0], 0.0, 255.0) as u8;
-                self.fg[o + 1] = clamp(fg_c[1], 0.0, 255.0) as u8;
-                self.fg[o + 2] = clamp(fg_c[2], 0.0, 255.0) as u8;
-
-                if bg_scale > 0.025 && out.is_body {
-                    let k = clamp(bg_scale, 0.0, 0.92);
-                    let (bg_c, _) = transform_color(
-                        lerp(void_bg[0], graded[0], k),
-                        lerp(void_bg[1], graded[1], k),
-                        lerp(void_bg[2], graded[2], k),
-                        color_mode,
-                        reg,
-                        c,
-                        row,
-                        true,
-                    );
-                    self.bg[o] = clamp(bg_c[0], 0.0, 255.0) as u8;
-                    self.bg[o + 1] = clamp(bg_c[1], 0.0, 255.0) as u8;
-                    self.bg[o + 2] = clamp(bg_c[2], 0.0, 255.0) as u8;
-                    self.has_bg[i] = 1;
-                } else {
-                    self.has_bg[i] = 0;
-                }
+        // 4. Active teardrops
+        self.tear_anchors.clear();
+        if !pose.tears.is_empty() {
+            let ref_ap = Self::aperture_eval(fc.anatomy, fc.rig.as_ref(), 0.0, pose, params);
+            let span = ref_ap.right_x - ref_ap.left_x;
+            for td in &pose.tears {
+                let ax = ref_ap.left_x + td.t * span;
+                let ap = Self::aperture_eval(fc.anatomy, fc.rig.as_ref(), ax, pose, params);
+                let ay = ap.lower + 0.008;
+                let r_scale = 0.55 + 0.45 * sstep(0.0, 1.0, td.swell);
+                self.tear_anchors.push(TearAnchor {
+                    ax,
+                    ay,
+                    cx: ax + td.x,
+                    cy: ay + td.y_offset,
+                    rx: td.radius * r_scale * 0.88,
+                    ry: td.radius * r_scale * 1.34,
+                    alpha: td.alpha * clamp(0.45 + 0.55 * td.swell, 0.0, 1.0),
+                    swell: td.swell,
+                });
             }
         }
     }
 
     #[inline]
-    fn sample_point(
-        &self,
-        x: f32,
-        y: f32,
-        si: usize,
-        ap: &ApertureSlice,
-        pose: &EyePose,
-        config: &EyeConfig,
-        fc: &FrameCtx<'_>,
-    ) -> SampleOut {
-        let mut out = match fc.anatomy {
-            AnatomyId::Masculine => self.shade_masculine(x, y, si, ap, pose, config, fc),
-            AnatomyId::Feminine => self.shade_feminine(x, y, si, ap, pose, config, fc),
-            AnatomyId::Entity => self.shade_entity(x, y, si, ap, pose, config, fc),
-        };
-        if !self.tear_anchors.is_empty() && y > -0.15 {
-            self.apply_tears(x, y, &mut out, fc.refl, fc.is_pixel, fc.aa);
+    fn backdrop_at(&self, x: f32, y: f32, fc: &FrameCtx) -> Rgb {
+        if let Some(halo) = fc.halo_bg {
+            let sx = x * self.scale;
+            let sy = y * self.scale;
+            let rad = fc.view_w.max(fc.view_h) * 0.56;
+            let d = h2(sx, sy) / rad.max(1.0);
+            let h = (1.0 - sstep(0.04, 1.0, d)).fpow(1.6) * 0.85;
+            [
+                lerp(fc.void_bg[0], halo[0], h),
+                lerp(fc.void_bg[1], halo[1], h),
+                lerp(fc.void_bg[2], halo[2], h),
+            ]
+        } else {
+            fc.void_bg
         }
-        out
     }
 
-    /// Applies the true geometric glowing heart pupil & romantic outer halo in `StronglyInLove`
-    /// or `PupilShapeMode::Heart`. Shared cleanly across all three anatomies.
+    /// Applies luminous anime-style heart pupil coloring (inside & glowing rim aura) for `StronglyInLove`.
     #[inline]
-    fn shade_heart_overlay(
+    #[allow(clippy::too_many_arguments)]
+    fn blend_heart_pupil(
         rgb: &mut Rgb,
-        un: f32,
-        vn: f32,
         pf: f32,
-        heart_w: f32,
-        heart_sd: f32,
-        heart_pulse: f32,
-        lid_sh: f32,
+        heart_blend: f32,
+        vn: f32,
+        iris_mix: f32,
         config: &EyeConfig,
+        lid_sh: f32,
         reg: &mut CellRegion,
-        edge_mag: &mut f32,
-        lum: &mut f32,
-        bg_factor: &mut f32,
         fg_boost: &mut f32,
     ) {
-        if heart_w <= 0.005 {
+        if heart_blend <= 0.01 {
             return;
         }
-        let hc = &config.heart_pupil;
-        let base_col = u8_to_rgb(hc.color);
-        let intensity = clamp(hc.intensity, 0.0, 1.5);
-        let glow_str = clamp(hc.glow_intensity, 0.0, 2.0) * (0.82 + 0.36 * heart_pulse);
-
-        // Soft radiant outer bloom bleeding warmly onto the surrounding iris stroma
-        if heart_sd > -0.02 && heart_sd < 0.34 {
-            let halo = (-heart_sd.max(0.0) * heart_sd.max(0.0) / 0.018).exp()
-                * glow_str
-                * heart_w
-                * 0.58
-                * (0.45 + 0.55 * lid_sh);
-            mix_rgb(rgb, base_col, clamp(halo, 0.0, 0.78));
-            // Crisp bright luminous rim right along the heart contour
-            let rim = gauss(heart_sd, 0.024) * glow_str * heart_w * 0.85 * (0.55 + 0.45 * lid_sh);
-            if rim > 0.04 {
-                let rim_col = [
-                    lerp(base_col[0], 255.0, 0.68),
-                    lerp(base_col[1], 240.0, 0.68),
-                    lerp(base_col[2], 248.0, 0.68),
-                ];
-                mix_rgb(rgb, rim_col, clamp(rim, 0.0, 0.94));
-                if rim > 0.32 && (0.92..=1.12).contains(&pf) {
-                    *reg = CellRegion::HeartRim;
-                    *edge_mag = edge_mag.max(clamp(rim, 0.0, 1.0));
-                }
+        let hc = [
+            config.heart.color[0] as f32,
+            config.heart.color[1] as f32,
+            config.heart.color[2] as f32,
+        ];
+        let glow = config.heart.glow;
+        let inten = clamp(config.heart.intensity, 0.0, 1.5);
+        // Inside the heart pupil (`iris_mix < 1.0`): velvety deep tinted crown -> vivid luminous heart core -> sparkling rim
+        let inside = (1.0 - iris_mix) * heart_blend;
+        if inside > 0.01 {
+            let crown_shade = lerp(0.54, 1.06, sstep(-0.55, 0.55, vn));
+            let rim_glow = sstep(0.55, 0.98, pf);
+            let mut h_col = [
+                clamp(
+                    hc[0] * (0.48 + 0.42 * crown_shade) * (0.72 + 0.35 * lid_sh),
+                    0.0,
+                    255.0,
+                ),
+                clamp(
+                    hc[1] * (0.42 + 0.46 * crown_shade) * (0.72 + 0.35 * lid_sh),
+                    0.0,
+                    255.0,
+                ),
+                clamp(
+                    hc[2] * (0.46 + 0.44 * crown_shade) * (0.72 + 0.35 * lid_sh),
+                    0.0,
+                    255.0,
+                ),
+            ];
+            // Bright luminous inner heart highlight
+            let core_bloom = (1.0 - sstep(0.0, 0.85, pf)) * 0.38 * glow * inten;
+            mix_rgb(
+                &mut h_col,
+                [255.0, lerp(hc[1], 255.0, 0.62), lerp(hc[2], 255.0, 0.68)],
+                clamp(core_bloom, 0.0, 0.72),
+            );
+            let dark_rim = clamp(config.heart.dark_rim, 0.0, 1.0);
+            // Crisp radiant rim tracing the heart boundary (`1st-v4` default)
+            mix_rgb(
+                &mut h_col,
+                [255.0, lerp(hc[1], 255.0, 0.45), lerp(hc[2], 255.0, 0.52)],
+                clamp(rim_glow * (0.42 + 0.25 * glow) * (1.0 - dark_rim * 0.72), 0.0, 0.85),
+            );
+            // Optional deep velvet-dark pupil contour (merged from `4th-best-eye-v4-2nd-try`)
+            if dark_rim > 0.005 {
+                let velvet_edge = sstep(0.58, 0.99, pf) * dark_rim;
+                let inner_depth = (1.0 - sstep(0.0, 0.72, pf)) * 0.22 * dark_rim;
+                mix_rgb(&mut h_col, [26.0, 6.0, 18.0], clamp(velvet_edge * 0.86, 0.0, 0.90));
+                h_col[0] = (h_col[0] * (1.0 + inner_depth)).min(255.0);
+            }
+            mix_rgb(rgb, h_col, clamp(inside * (0.78 + 0.22 * inten), 0.0, 0.96));
+            if inside > 0.38 {
+                *reg = if pf > 0.82 {
+                    CellRegion::HeartRim
+                } else {
+                    CellRegion::HeartPupil
+                };
+                *fg_boost = 1.38;
             }
         }
+        // Soft glowing romantic aura bleeding outward onto the adjacent iris
+        if (0.92..1.85).contains(&pf) && glow > 0.02 {
+            let aura = gauss(pf - 1.0, 0.26) * heart_blend * glow * 0.42;
+            rgb[0] = (rgb[0] + hc[0] * aura).min(255.0);
+            rgb[1] = (rgb[1] + hc[1] * aura).min(255.0);
+            rgb[2] = (rgb[2] + hc[2] * aura).min(255.0);
+        }
+    }
 
-        // Rich velvety luminous heart core (deep jewel center, glowing pastel-rose edge)
-        if pf < 1.04 {
-            let inside = 1.0 - sstep(0.92, 1.04, pf);
-            let k = inside * heart_w;
-            // Inner depth gradient: glossy darker center-top -> vivid saturated mid -> bright glowing rim
-            let depth = clamp(-heart_sd / 0.36, 0.0, 1.0);
-            let core_dark = [base_col[0] * 0.38, base_col[1] * 0.16, base_col[2] * 0.34];
-            let core_bright = [
-                lerp(base_col[0], 255.0, 0.52),
-                lerp(base_col[1], 228.0, 0.52),
-                lerp(base_col[2], 244.0, 0.52),
+    fn apply_tears(
+        &self,
+        x: f32,
+        y: f32,
+        out: &mut SampleOut,
+        reflections: f32,
+        is_pixel: bool,
+        aa: f32,
+    ) {
+        for td in &self.tear_anchors {
+            let dx = x - td.cx;
+            let dy = y - td.cy;
+
+            if y >= td.ay - 0.01 && y < td.cy - td.ry * 0.35 && td.swell > 0.85 {
+                let u_trail = clamp((y - td.ay) / (td.cy - td.ay).max(0.04), 0.0, 1.0);
+                let tx = lerp(td.ax, td.cx, u_trail);
+                let t_dist = (x - tx).abs();
+                let t_w = td.rx * (0.28 + 0.25 * u_trail);
+                if t_dist < t_w * 1.8 {
+                    let tv = (1.0 - sstep(0.15, 1.0, t_dist / t_w))
+                        * u_trail
+                        * td.alpha
+                        * 0.34
+                        * reflections;
+                    if tv > 0.03 {
+                        mix_rgb(&mut out.rgb, [214.0, 232.0, 250.0], tv * 0.56);
+                        out.is_body = true;
+                        out.alpha = out.alpha.max(tv * 0.75);
+                        out.lum = clamp(out.lum.max(tv * 0.9), 0.0, 1.0);
+                        if !is_pixel
+                            && tv > 0.14
+                            && matches!(out.reg, CellRegion::Skin | CellRegion::Mantle)
+                        {
+                            out.reg = CellRegion::TearTrail;
+                        }
+                    }
+                }
+            }
+
+            if dx.abs() > td.rx * 1.9 || dy < -td.ry * 1.8 || dy > td.ry * 1.65 {
+                continue;
+            }
+            let sd = h2(
+                (dx - td.rx * 0.12) / (td.rx * 1.08),
+                (dy - td.ry * 0.22) / (td.ry * 1.02),
+            );
+            if sd < 1.25 && sd > 0.6 {
+                let sh_a = (1.0 - sstep(0.75, 1.22, sd)) * 0.38 * td.alpha;
+                mix_rgb(&mut out.rgb, C_TEAR_SHADOW, sh_a);
+            }
+            let vn = dy / td.ry;
+            let pinch = if vn < 0.0 {
+                clamp(1.0 - (-vn) * 0.62, 0.12, 1.0)
+            } else {
+                1.0 + vn * 0.12
+            };
+            let un = dx / (td.rx * pinch);
+            let d = (un * un + vn * vn).sqrt();
+            let edge = if is_pixel {
+                1.0 - sstep(1.0 - aa * 10.0, 1.0 + aa * 10.0, d)
+            } else if d < 1.05 {
+                1.0
+            } else {
+                0.0
+            };
+            if edge <= 0.01 {
+                continue;
+            }
+            let a = edge * td.alpha;
+            let rim = sstep(0.68, 0.98, d);
+            let glass = [
+                out.rgb[0] * 0.88 + 42.0 + rim * 26.0,
+                out.rgb[1] * 0.92 + 54.0 + rim * 34.0,
+                out.rgb[2] * 0.98 + 72.0 + rim * 44.0,
             ];
-            let mut h_col = core_dark;
+            mix_rgb(&mut out.rgb, glass, a * 0.64);
             mix_rgb(
-                &mut h_col,
-                base_col,
-                clamp((1.0 - depth) * 1.15 * intensity + 0.25, 0.0, 1.0),
+                &mut out.rgb,
+                [
+                    C_TEAR_SHADOW[0] + 24.0,
+                    C_TEAR_SHADOW[1] + 32.0,
+                    C_TEAR_SHADOW[2] + 44.0,
+                ],
+                rim * a * 0.28,
             );
-            // Soft bottom-lobe inner caustic sheen
-            let inner_caustic = sstep(-0.1, 0.55, vn) * (1.0 - depth * 0.65) * 0.52;
-            mix_rgb(
-                &mut h_col,
-                core_bright,
-                clamp(
-                    inner_caustic + (1.0 - depth).powf(2.6) * 0.55 * glow_str.min(1.3),
-                    0.0,
-                    0.92,
-                ),
-            );
-            // Keep rich velvet contrast without washing out
-            let pulse_lift = 0.92 + 0.18 * heart_pulse;
-            scale_rgb(
-                &mut h_col,
-                clamp((0.68 + 0.34 * lid_sh) * pulse_lift, 0.42, 1.18),
-            );
-
-            // Tiny adorable crisp internal glossy highlight on upper-left heart lobe
-            let lobe_glint = gauss(
-                h2(
-                    (un + 0.14 * hc.size / 0.56) / 0.055,
-                    (vn + 0.11 * hc.size / 0.56) / 0.038,
-                ),
-                1.0,
-            ) * 0.72
-                * k;
-            mix_rgb(&mut h_col, C_WHITE, clamp(lobe_glint, 0.0, 0.88));
-
-            mix_rgb(rgb, h_col, clamp(k, 0.0, 0.98));
-            if k > 0.35 && pf < 0.96 {
-                *reg = CellRegion::HeartPupil;
-                *lum = luma(*rgb).max(0.42);
-                *bg_factor = 0.52;
-                *fg_boost = 1.32;
+            let sp1 = gauss(h2((un + 0.34) / 0.34, (vn + 0.18) / 0.28), 1.0) * 1.15 * reflections;
+            let sp2 = gauss(h2((un - 0.18) / 0.56, (vn - 0.52) / 0.28), 1.0) * 0.78 * reflections;
+            let glint = clamp((sp1 + sp2) * a, 0.0, 0.98);
+            mix_rgb(&mut out.rgb, C_WHITE, glint);
+            out.is_body = true;
+            out.alpha = out.alpha.max(clamp(a * 0.95 + glint, 0.0, 1.0));
+            if a > 0.28 {
+                out.reg = CellRegion::Tear;
+                out.lum = clamp(0.42 + glint * 0.65, 0.0, 1.0);
+                out.bg_factor = 0.28;
+                out.fg_boost = 1.25;
             }
         }
     }
 
-    /// MASCULINE — Verbatim shader port of `second-best-eye/src/eye/renderer.ts` (Hunter Eye).
-    fn shade_masculine(
+    // =========================================================================
+    // 1. MASCULINE — Faithful port of `second-best-eye/` Hunter Eye
+    // =========================================================================
+    #[allow(clippy::too_many_arguments)]
+    fn shade_masculine_sample(
         &self,
+        assets: &AnatomyAssets,
         x: f32,
         y: f32,
-        si: usize,
+        s_idx: usize,
         ap: &ApertureSlice,
+        rig: &MasculineRig,
         pose: &EyePose,
         config: &EyeConfig,
-        fc: &FrameCtx<'_>,
+        params: &AnatomyParams,
+        fc: &FrameCtx,
     ) -> SampleOut {
-        let mut out = SampleOut {
-            rgb: fc.void_bg,
-            reg: CellRegion::Void,
-            dir_x: 1.0,
-            fg_boost: 1.0,
-            ..Default::default()
-        };
-        let rig = match fc.rig {
-            Some(r) => r,
-            None => return out,
-        };
+        let mut out = SampleOut::default();
         let prof = &pose.profile;
-        let iris = fc.iris;
         let skin = &fc.skin;
-        let params = fc.params;
+        let iris = &fc.iris;
+        let f = fc.f;
+        let r_ax = fc.r_ax;
+        let d_ax = fc.d_ax;
         let flush = prof.flush_color;
-        let flush_amp = prof.flush_amp;
+        let flush_amp = if fc.is_love_clean {
+            prof.flush_amp * 0.35
+        } else {
+            prof.flush_amp
+        };
+        let refl = fc.reflections;
+        let detail = fc.detail;
+
         let in_eye = ap.in_range && pose.lid > 0.025 && y > ap.upper && y < ap.lower;
 
         if in_eye {
@@ -1459,33 +1165,42 @@ impl EyeRenderer {
             let nx = clamp(x / 1.18, -0.98, 0.98);
             let ny = clamp((y - fc.iris_y_off) / 1.02, -0.98, 0.98);
             let nz = (1.0 - nx * nx * 0.68 - ny * ny * 0.58).max(0.08).sqrt();
-            let diff = (nx * LIGHT_M[0] + ny * LIGHT_M[1] + nz * LIGHT_M[2]).max(0.0);
+            let diff = (nx * fc.light[0] + ny * fc.light[1] + nz * fc.light[2]).max(0.0);
 
             let mut sh = 0.78 + 0.16 * diff;
             let cast_shadow =
-                (1.0 - sstep(0.04, 0.175, d_up)) * 0.54 + 0.26 * fast_exp(-d_up * (1.0 / 0.055));
+                (1.0 - sstep(0.04, 0.175, d_up)) * 0.54 + 0.26 * (-d_up / 0.055).fexp();
             sh -= cast_shadow;
-            sh -= 0.14 * fast_exp(-d_low * (1.0 / 0.085));
+            sh -= 0.14 * (-d_low / 0.085).fexp();
             sh -= 0.18 * sstep(0.68, 1.18, x.abs());
 
-            out.rgb = skin.sclera;
-            scale_rgb(&mut out.rgb, clamp(sh, 0.36, 0.99));
+            let scl = clamp(sh, 0.36, 0.99);
+            out.rgb = [
+                skin.sclera[0] * scl,
+                skin.sclera[1] * scl,
+                skin.sclera[2] * scl,
+            ];
             mix_rgb(
                 &mut out.rgb,
                 skin.sclera_shadow,
-                clamp(cast_shadow * 0.78 + (0.94 - sh) * 0.32, 0.0, 0.68),
+                clamp(cast_shadow * 0.78 + (0.94 - scl) * 0.32, 0.0, 0.68),
             );
 
             let corner_inner = 1.0 - sstep(0.0, 0.16, ap.t);
             let corner_outer = sstep(0.86, 1.0, ap.t);
             let corner_t = corner_inner.max(corner_outer);
-            let red_factor = 0.14 + prof.vein_flush * 0.36;
+            let red_factor = 0.14
+                + if fc.is_love_clean {
+                    0.0
+                } else {
+                    prof.vein_flush * 0.36
+                };
             mix_rgb(
                 &mut out.rgb,
                 skin.caruncle,
                 clamp(corner_t * red_factor, 0.0, 0.44),
             );
-            if prof.sclera_flush > 0.01 {
+            if !fc.is_love_clean && prof.sclera_flush > 0.01 {
                 mix_rgb(
                     &mut out.rgb,
                     flush,
@@ -1493,13 +1208,14 @@ impl EyeRenderer {
                 );
             }
             if d_low < 0.036 {
-                mix_rgb(&mut out.rgb, skin.waterline, (1.0 - d_low / 0.036) * 0.34);
+                let wl = (1.0 - d_low / 0.036) * 0.34;
+                mix_rgb(&mut out.rgb, skin.waterline, wl);
             }
             out.reg = CellRegion::Sclera;
             out.bg_factor = 0.34;
             out.fg_boost = 1.04;
 
-            // Inner medial caruncle
+            // Delicate tucked inner medial caruncle
             if ap.t < 0.115 {
                 let cx_car = rig.left_x + (rig.right_x - rig.left_x) * 0.024;
                 let cy_car = rig.inner_y + 0.006;
@@ -1507,10 +1223,9 @@ impl EyeRenderer {
                 if cd < 1.15 {
                     let car = 1.0 - sstep(0.12, 1.12, cd);
                     mix_rgb(&mut out.rgb, skin.caruncle, car * 0.56);
-                    mix_rgb(&mut out.rgb, skin.shadow, car * 0.22);
-                    let dot = gauss(h2(x - (cx_car + 0.018), y - (cy_car - 0.004)), 0.018)
-                        * fc.refl
-                        * 0.48;
+                    mix_rgb(&mut out.rgb, skin.shadow, car * 0.20);
+                    let dot =
+                        gauss(h2(x - (cx_car + 0.018), y - (cy_car - 0.004)), 0.018) * refl * 0.48;
                     mix_rgb(&mut out.rgb, C_WHITE, clamp(dot, 0.0, 0.72));
                     if car > 0.48 {
                         out.reg = CellRegion::Caruncle;
@@ -1518,30 +1233,12 @@ impl EyeRenderer {
                 }
             }
 
-            out.lum = luma(out.rgb);
-            if d_edge < fc.edge_band * 0.9 {
-                out.edge_mag = 1.0 - d_edge / (fc.edge_band * 0.9);
-                let slope = if d_up < d_low {
-                    ap.upper_slope
-                } else {
-                    ap.lower_slope
-                };
-                let nl = h2(slope, 1.0);
-                out.norm_x = if d_up < d_low { slope } else { -slope } / nl;
-                out.norm_y = if d_up < d_low { -1.0 } else { 1.0 } / nl;
-            }
-
-            // Capillaries (suppressed in Love / StronglyInLove)
-            let vcov = self.vein_cov[si];
+            // Branching scleral capillaries
+            let vcov = self.vein_cov[s_idx];
             let vein_thresh = if prof.vein_flush > 0.5 { 0.18 } else { 0.34 };
-            if vcov > vein_thresh
-                && !matches!(out.reg, CellRegion::Caruncle)
-                && prof.vein_flush > 0.04
-            {
+            if !fc.is_love_clean && vcov > vein_thresh && out.reg != CellRegion::Caruncle {
                 let va = clamp(
-                    (vcov - (vein_thresh - 0.06))
-                        * (0.18 + prof.vein_flush * 0.72)
-                        * params.capillaries,
+                    (vcov - (vein_thresh - 0.06)) * (0.18 + prof.vein_flush * 0.72),
                     0.0,
                     0.92,
                 );
@@ -1551,36 +1248,37 @@ impl EyeRenderer {
                 }
                 if va > 0.30 {
                     out.reg = CellRegion::Vein;
-                    out.dir_x = self.vein_dx[si];
-                    out.dir_y = self.vein_dy[si];
+                    out.dir_x = self.vein_dx[s_idx];
+                    out.dir_y = self.vein_dy[s_idx];
                     out.contrast = va;
-                    out.lum = clamp(out.lum * 0.72 + 0.14, 0.18, 0.78);
                     out.fg_boost = 1.12;
                 }
             }
 
-            // 3D Recessed Masculine Hunter Iris & Pupil
+            // 3D recessed piercing Masculine Hunter Iris
             let y_eye = y - fc.iris_y_off;
-            let fz = fc.f[2].max(0.24);
-            let z = (IRIS_D_ENTITY - fc.f[0] * x - fc.f[1] * y_eye) / fz;
-            let px = x - fc.f[0] * IRIS_D_ENTITY;
-            let py = y_eye - fc.f[1] * IRIS_D_ENTITY;
-            let pz = z - fc.f[2] * IRIS_D_ENTITY;
-            let ia = px * fc.r_ax[0] + py * fc.r_ax[1] + pz * fc.r_ax[2];
-            let ib = (px * fc.d_ax[0] + py * fc.d_ax[1] + pz * fc.d_ax[2]) / fc.iris_oval;
+            let fz = f[2].max(0.24);
+            let z = (fc.iris_d - f[0] * x - f[1] * y_eye) / fz;
+            let px = x - f[0] * fc.iris_d;
+            let py = y_eye - f[1] * fc.iris_d;
+            let pz = z - f[2] * fc.iris_d;
+            let ia = px * r_ax[0] + py * r_ax[1] + pz * r_ax[2];
+            let ib_raw = px * d_ax[0] + py * d_ax[1] + pz * d_ax[2];
+            let ib = ib_raw / fc.iris_oval;
             let rr = h2(ia, ib);
             let rn = rr / fc.iris_r;
 
             if (0.98..1.16).contains(&rn) {
-                scale_rgb(&mut out.rgb, 1.0 - 0.22 * gauss(rn - 1.03, 0.055));
+                let s = 1.0 - 0.22 * gauss(rn - 1.03, 0.055);
+                out.rgb = [out.rgb[0] * s, out.rgb[1] * s, out.rgb[2] * s];
             }
 
             if rn < 1.045 {
-                let sclera_rgb = out.rgb;
-                let i_theta = ib.atan2(ia);
+                let s_rgb = out.rgb;
+                let i_theta = ib.fatan2(ia);
                 let un = ia / fc.iris_r;
                 let vn = ib / fc.iris_r;
-                let ps = evaluate_pupil(
+                let pe = pupil_field_ex(
                     un,
                     vn,
                     i_theta,
@@ -1589,235 +1287,247 @@ impl EyeRenderer {
                     pose.time,
                     AnatomyId::Masculine,
                     params.pupil_shape,
-                    config,
+                    config.rage_slit_strength,
+                    config.feline_lenticular,
+                    &config.heart,
                 );
-                let pf = ps.pf;
-
+                let pf = pe.pf;
                 let glow_mul =
                     params.iris_glow * clamp(0.65 + prof.iris_caustic * 0.45, 0.45, 1.55);
                 let upper_shade = 1.0 - sstep(0.06, 0.24, d_up);
                 let lid_sh = clamp(
-                    1.0 - upper_shade * 0.56 - 0.14 * (-d_low / 0.06).exp(),
+                    1.0 - upper_shade * 0.56 - 0.14 * (-d_low / 0.06).fexp(),
                     0.32,
                     1.0,
                 );
 
-                if pf < 1.0 {
-                    let pt = iris.pupil_tint;
-                    out.rgb = [pt[0] * 0.16, pt[1] * 0.16, pt[2] * 0.18];
-                    let edge_ring = sstep(0.68, 0.98, pf);
-                    mix_rgb(&mut out.rgb, pt, edge_ring * 0.46 * lid_sh);
-                    let inner_glow =
-                        gauss(h2(un - 0.05, vn - 0.14), 0.34) * prof.tapetum_amp * 0.38 * lid_sh;
-                    mix_rgb(&mut out.rgb, iris.base, clamp(inner_glow, 0.0, 0.42));
-                    if pf > 0.88 {
-                        let rk = (pf - 0.88) / 0.12;
-                        mix_rgb(&mut out.rgb, iris.centre, rk * 0.42 * lid_sh);
-                        out.reg = CellRegion::PupilRim;
-                        out.edge_mag = out.edge_mag.max(rk * 0.72);
-                        out.norm_x = -i_theta.cos();
-                        out.norm_y = -i_theta.sin();
-                        out.lum = clamp(0.16 + rk * 0.30 * lid_sh, 0.08, 0.52);
-                    } else {
-                        out.reg = CellRegion::Pupil;
-                        out.lum = luma(out.rgb).min(0.42);
-                    }
-                    out.bg_factor = 0.06;
-                    out.fg_boost = 1.12;
+                let pupil_aa = if fc.is_pixel {
+                    clamp(fc.aa * 4.2, 0.015, 0.09)
                 } else {
-                    let d_in = pf - 1.0;
+                    0.01
+                };
+                let iris_mix = sstep(1.0 - pupil_aa, 1.0 + pupil_aa, pf);
+
+                // Pupil interior
+                let pt = iris.pupil_tint;
+                let mut p_rgb = [pt[0] * 0.16, pt[1] * 0.16, pt[2] * 0.18];
+                let edge_ring = sstep(0.68, 0.98, pf);
+                mix_rgb(&mut p_rgb, pt, edge_ring * 0.46 * lid_sh);
+                let inner_glow =
+                    gauss(h2(un - 0.05, vn - 0.14), 0.34) * prof.tapetum_amp * 0.38 * lid_sh;
+                mix_rgb(&mut p_rgb, iris.base, clamp(inner_glow, 0.0, 0.42));
+                if pf > 0.88 {
+                    let rk = clamp((pf - 0.88) / 0.12, 0.0, 1.0);
+                    mix_rgb(&mut p_rgb, iris.centre, rk * 0.42 * lid_sh);
+                }
+
+                // Iris stroma
+                let mut i_rgb = p_rgb;
+                let mut lim = 0.0f32;
+                let mut col_bump = 0.0f32;
+                let mut crypt_a = 0.0f32;
+                let mut fleck_a = 0.0f32;
+                let mut fibre = 0.0f32;
+                let (ca, sa) = if rr > 1e-5 {
+                    (ia / rr, ib / rr)
+                } else {
+                    (1.0, 0.0)
+                };
+
+                if iris_mix > 0.002 {
+                    let d_in = (pf - 1.0).max(0.0);
                     let d_out = (1.0 - rn).max(0.001);
                     let tr = clamp(d_in / (d_in + d_out * 0.85), 0.0, 1.0);
-                    let (ca, sa) = if rr > 1e-5 {
-                        (ia / rr, ib / rr)
-                    } else {
-                        (1.0, 0.0)
-                    };
                     let rt = lerp(0.28, 1.0, tr);
-                    let (crypt_a, fleck_a) = self.tables.sample_iris_lut(ca * rt, sa * rt);
+                    let (ca_l, fa_l) = assets.sample_iris_lut(ca * rt, sa * rt);
+                    crypt_a = ca_l;
+                    fleck_a = fa_l;
 
-                    let wob = 0.028 * (i_theta * 7.0 + tr * 4.5).sin()
-                        + 0.015 * (i_theta * 15.0 - tr * 6.2).sin();
+                    let wob = 0.028 * (i_theta * 7.0 + tr * 4.5).fsin()
+                        + 0.015 * (i_theta * 15.0 - tr * 6.2).fsin();
                     let th = i_theta + wob * (1.0 - tr * 0.4);
-                    let f1 = (th * 82.0 + 2.2 * (i_theta * 11.0 + tr * 7.2).sin()).sin();
-                    let f2 = (th * 38.0 - 1.8 * (i_theta * 7.0 - tr * 5.4).sin()).sin();
-                    let f3 = (th * 12.0 + 1.4 * (i_theta * 4.0 + 0.8).sin()).sin();
-                    let fibre = (f1 * 0.42 + f2 * 0.36 + f3 * 0.22) * clamp(fc.detail, 0.35, 1.5);
+                    let f1 = (th * 82.0 + 2.2 * (i_theta * 11.0 + tr * 7.2).fsin()).fsin();
+                    let f2 = (th * 38.0 - 1.8 * (i_theta * 7.0 - tr * 5.4).fsin()).fsin();
+                    let f3 = (th * 12.0 + 1.4 * (i_theta * 4.0 + 0.8).fsin()).fsin();
+                    fibre = (f1 * 0.42 + f2 * 0.36 + f3 * 0.22) * clamp(detail, 0.35, 1.5);
                     let pulse = if prof.iris_pulse_amp > 0.015 {
-                        (pose.pulse_phase - tr * 13.0).sin() * prof.iris_pulse_amp * 0.45
+                        (pose.pulse_phase - tr * 13.0).fsin() * prof.iris_pulse_amp * 0.45
                     } else {
                         0.0
                     };
 
                     let v_top = sstep(0.14, -0.76, vn);
                     let v_bot = sstep(-0.12, 0.78, vn);
-                    out.rgb = iris.centre;
-                    mix_rgb(&mut out.rgb, iris.base, sstep(0.08, 0.52, tr));
+                    i_rgb = iris.centre;
+                    mix_rgb(&mut i_rgb, iris.base, sstep(0.08, 0.52, tr));
                     mix_rgb(
-                        &mut out.rgb,
+                        &mut i_rgb,
                         iris.deep,
                         v_top * 0.72 + sstep(0.68, 0.98, tr) * 0.52,
                     );
 
-                    if fibre + pulse > 0.0 {
+                    let fp = fibre + pulse;
+                    if fp > 0.0 {
                         mix_rgb(
-                            &mut out.rgb,
+                            &mut i_rgb,
                             iris.light,
-                            clamp((fibre + pulse) * (0.42 + 0.36 * tr), 0.0, 0.82),
+                            clamp(fp * (0.42 + 0.36 * tr), 0.0, 0.82),
                         );
                     } else {
-                        mix_rgb(
-                            &mut out.rgb,
-                            iris.deep,
-                            clamp(-(fibre + pulse) * 0.68, 0.0, 0.80),
-                        );
+                        mix_rgb(&mut i_rgb, iris.deep, clamp(-fp * 0.68, 0.0, 0.80));
                     }
 
-                    let col_r = 0.34 + 0.036 * (i_theta * 18.0).sin();
-                    let col_bump = gauss(tr - col_r, 0.036);
-                    mix_rgb(&mut out.rgb, iris.light, col_bump * 0.56);
-                    mix_rgb(&mut out.rgb, iris.deep, gauss(tr, 0.06) * 0.62);
-                    mix_rgb(&mut out.rgb, iris.crypt, crypt_a * 0.58 * fc.detail);
-                    mix_rgb(&mut out.rgb, iris.fleck, fleck_a * 0.62 * fc.detail);
+                    let col_r = 0.34 + 0.036 * (i_theta * 18.0).fsin();
+                    col_bump = gauss(tr - col_r, 0.036);
+                    mix_rgb(&mut i_rgb, iris.light, col_bump * 0.56);
+                    mix_rgb(&mut i_rgb, iris.deep, gauss(tr, 0.06) * 0.62);
+
+                    mix_rgb(&mut i_rgb, iris.crypt, crypt_a * 0.58 * detail);
+                    mix_rgb(&mut i_rgb, iris.fleck, fleck_a * 0.62 * detail);
 
                     let caustic_dir = clamp(ca * 0.46 + sa * 0.88, 0.0, 1.0);
                     let caustic = caustic_dir * caustic_dir * gauss(tr - 0.52, 0.32) * glow_mul;
-                    mix_rgb(&mut out.rgb, iris.glow, clamp(caustic * 0.72, 0.0, 0.88));
+                    mix_rgb(&mut i_rgb, iris.glow, clamp(caustic * 0.72, 0.0, 0.88));
                     mix_rgb(
-                        &mut out.rgb,
+                        &mut i_rgb,
                         iris.fleck,
                         clamp(caustic * 0.34 * v_bot, 0.0, 0.52),
                     );
+
                     mix_rgb(
-                        &mut out.rgb,
+                        &mut i_rgb,
                         flush,
                         flush_amp * (0.24 + 0.22 * fibre.max(0.0) + 0.24 * pulse.max(0.0)),
                     );
 
-                    let lim = sstep(0.80, 0.985, rn + 0.012 * (i_theta * 16.0).sin());
+                    lim = sstep(0.80, 0.985, rn + 0.012 * (i_theta * 16.0).fsin());
                     mix_rgb(
-                        &mut out.rgb,
+                        &mut i_rgb,
                         iris.limbus,
-                        clamp(lim * 0.95 * (params.limbus_strength / 1.15), 0.0, 0.98),
+                        clamp(lim * 0.95 * params.limbus_strength, 0.0, 0.98),
                     );
 
-                    scale_rgb(
-                        &mut out.rgb,
-                        lid_sh * (0.96 + 0.14 * clamp(-(ca + sa) * 0.45, -1.0, 1.0)),
-                    );
+                    let bowl = lid_sh * (0.96 + 0.14 * clamp(-(ca + sa) * 0.45, -1.0, 1.0));
+                    i_rgb = [i_rgb[0] * bowl, i_rgb[1] * bowl, i_rgb[2] * bowl];
+                }
 
-                    out.contrast = fibre.abs() * 0.68 + pulse.max(0.0) * 0.25;
-                    if lim > 0.54 {
-                        out.reg = CellRegion::Limbus;
-                        if (0.93..1.01).contains(&rn) {
-                            out.edge_mag = out.edge_mag.max(lim);
-                        }
-                        out.norm_x = ca;
-                        out.norm_y = sa;
-                        out.bg_factor = 0.28;
-                    } else if crypt_a > 0.48 {
-                        out.reg = CellRegion::Crypt;
-                        out.bg_factor = 0.20;
-                    } else if fleck_a > 0.50 {
-                        out.reg = CellRegion::Fleck;
-                        out.bg_factor = 0.36;
-                    } else if col_bump > 0.64 {
-                        out.reg = CellRegion::Collarette;
-                        out.bg_factor = 0.38;
+                let mut c_rgb = [
+                    lerp(p_rgb[0], i_rgb[0], iris_mix),
+                    lerp(p_rgb[1], i_rgb[1], iris_mix),
+                    lerp(p_rgb[2], i_rgb[2], iris_mix),
+                ];
+
+                out.dir_x = r_ax[0] * ia + d_ax[0] * ib;
+                out.dir_y = r_ax[1] * ia + d_ax[1] * ib;
+                out.contrast = fibre.abs() * 0.68;
+
+                if iris_mix < 0.35 {
+                    out.reg = if pf > 0.86 {
+                        CellRegion::PupilRim
                     } else {
-                        out.reg = CellRegion::Iris;
-                        out.bg_factor = 0.40;
+                        CellRegion::Pupil
+                    };
+                    out.bg_factor = 0.06;
+                    out.fg_boost = 1.12;
+                } else if lim > 0.54 {
+                    out.reg = CellRegion::Limbus;
+                    if rn > 0.93 && rn < 1.01 {
+                        out.edge_mag = out.edge_mag.max(lim);
                     }
+                    out.norm_x = ca;
+                    out.norm_y = sa;
+                    out.bg_factor = 0.28;
                     out.fg_boost = 1.26;
-                    out.dir_x = fc.r_ax[0] * ia + fc.d_ax[0] * ib;
-                    out.dir_y = fc.r_ax[1] * ia + fc.d_ax[1] * ib;
-                    out.lum = luma(out.rgb);
+                } else if crypt_a > 0.48 {
+                    out.reg = CellRegion::Crypt;
+                    out.bg_factor = 0.20;
+                    out.fg_boost = 1.26;
+                } else if fleck_a > 0.50 {
+                    out.reg = CellRegion::Fleck;
+                    out.bg_factor = 0.36;
+                    out.fg_boost = 1.26;
+                } else if col_bump > 0.64 {
+                    out.reg = CellRegion::Collarette;
+                    out.bg_factor = 0.38;
+                    out.fg_boost = 1.26;
+                } else {
+                    out.reg = CellRegion::Iris;
+                    out.bg_factor = 0.40;
+                    out.fg_boost = 1.26;
                 }
 
-                // True geometric heart pupil shader (if StronglyInLove or Heart shape)
-                if ps.heart_w > 0.005 {
-                    Self::shade_heart_overlay(
-                        &mut out.rgb,
-                        un,
-                        vn,
-                        pf,
-                        ps.heart_w,
-                        ps.heart_sd,
-                        ps.heart_pulse,
-                        lid_sh,
-                        config,
-                        &mut out.reg,
-                        &mut out.edge_mag,
-                        &mut out.lum,
-                        &mut out.bg_factor,
-                        &mut out.fg_boost,
-                    );
-                }
+                // Strongly in Love glowing heart pupil overlay
+                Self::blend_heart_pupil(
+                    &mut c_rgb,
+                    pf,
+                    pe.heart_blend,
+                    vn,
+                    iris_mix,
+                    config,
+                    lid_sh,
+                    &mut out.reg,
+                    &mut out.fg_boost,
+                );
 
-                // Masculine curved tilted window catchlight + crisp pinpoint + Love/StronglyInLove sparkles
-                let moist = clamp((0.82 + pose.moisture * 0.26) * fc.refl, 0.0, 2.2);
+                // Sleek tilted curved window highlight + crisp lower pinpoint (`second-best-eye/`)
+                let moist = clamp((0.82 + pose.moisture * 0.26) * refl, 0.0, 2.2);
                 let spark = prof.sparkle;
                 let hi_col = if spark > 0.25 && prof.tear_rate < 0.2 {
                     C_WARM_WHITE
                 } else {
                     C_WHITE
                 };
-                // Gently shift window slightly outward when pupil is huge in Love so it frames beautifully
-                let dil_shift = clamp((pose.pupil - 0.55) * 0.22, 0.0, 0.08);
-                let du = un + 0.41 + dil_shift;
-                let dv = vn + 0.26 + dil_shift * 0.6;
+                let du = un + 0.41;
+                let dv = vn + 0.26;
                 let rx = du * 0.80 + dv * 0.60;
                 let ry = -du * 0.60 + dv * 0.80 + rx * rx * 0.45;
                 let sq =
-                    ((rx.abs() / 0.155).powf(2.8) + (ry.abs() / 0.105).powf(2.8)).powf(1.0 / 2.8);
+                    ((rx.abs() / 0.155).fpow(2.8) + (ry.abs() / 0.105).fpow(2.8)).fpow(1.0 / 2.8);
                 let main_win = (1.0 - sstep(0.58, 1.08, sq)) * 1.08;
-                let main_halo = (-sq * sq * 0.32).exp() * 0.16;
+                let main_halo = (-sq * sq * 0.32).fexp() * 0.16;
                 let hd2 = h2(un - 0.38, vn - 0.30) / 0.068;
                 let sec_pin = (1.0 - sstep(0.42, 1.02, hd2)) * (0.86 + spark * 0.35);
-                let upper_sheen = (-((vn + 0.48 - un * un * 0.22) / 0.085).powi(2)).exp()
+                let upper_sheen = (-((vn + 0.48 - un * un * 0.22) / 0.085).powi(2)).fexp()
                     * (1.0 - sstep(0.10, 0.48, un.abs()))
                     * 0.14;
-                let love_dot = if spark > 0.25 {
-                    (1.0 - sstep(0.35, 1.0, h2(un + 0.28, vn - 0.42) / 0.062)) * spark * 0.62
-                } else {
-                    0.0
-                };
-                let hi = (main_win + main_halo + sec_pin + upper_sheen + love_dot) * moist;
+                let hi = (main_win + main_halo + sec_pin + upper_sheen) * moist;
                 if hi > 0.005 {
-                    mix_rgb(&mut out.rgb, hi_col, clamp(hi, 0.0, 0.99));
+                    mix_rgb(&mut c_rgb, hi_col, clamp(hi, 0.0, 0.99));
                     if hi > 0.42 {
                         out.reg = CellRegion::Catchlight;
-                        out.lum = clamp(0.48 + hi * 0.55, 0.0, 1.0);
                         out.bg_factor = 0.28;
                         out.fg_boost = 1.20;
                     }
                 }
 
                 // Soft AA limbal blend into sclera
-                if rn > 0.985 {
-                    let edge = 1.0 - sstep(0.985, 1.045, rn);
-                    out.rgb[0] = lerp(sclera_rgb[0], out.rgb[0], edge);
-                    out.rgb[1] = lerp(sclera_rgb[1], out.rgb[1], edge);
-                    out.rgb[2] = lerp(sclera_rgb[2], out.rgb[2], edge);
-                    if edge < 0.42 {
-                        out.reg = CellRegion::Limbus;
-                        out.bg_factor = 0.24;
-                    }
+                let edge = if rn > 0.985 {
+                    1.0 - sstep(0.985, 1.045, rn)
+                } else {
+                    1.0
+                };
+                out.rgb = [
+                    lerp(s_rgb[0], c_rgb[0], edge),
+                    lerp(s_rgb[1], c_rgb[1], edge),
+                    lerp(s_rgb[2], c_rgb[2], edge),
+                ];
+                if (pf - 1.0).abs() < 0.09 || (rn - 1.0).abs() < 0.07 {
+                    out.needs_aa = true;
                 }
             }
 
-            // Wet lower tear meniscus
+            // Wet lower tear meniscus & pooling (cleanly blends bottom iris rim to fix original seam)
             let pool = pose.tear_pool;
             let pool_band = 0.045 + pool * 0.068;
-            if !matches!(out.reg, CellRegion::Catchlight) && d_low < pool_band {
+            if out.reg != CellRegion::Catchlight && d_low < pool_band {
                 let mut tear = gauss(d_low - 0.012, 0.011)
                     * (0.22 + 0.78 * gauss(x + 0.04, 0.76))
                     * pose.moisture
-                    * fc.refl;
+                    * refl;
                 if pool > 0.05 {
                     let swell =
                         (gauss(ap.t - 0.34, 0.18) * 1.15 + gauss(ap.t - 0.62, 0.16) * 0.68) * pool;
-                    let shimmer = 0.78 + 0.22 * (pose.time * 3.8 + x * 18.0).sin();
+                    let shimmer = 0.78 + 0.22 * (pose.time * 3.8 + x * 18.0).fsin();
                     let pool_fill =
                         (1.0 - sstep(0.0, 0.025 + swell * 0.055, d_low)) * swell * shimmer;
                     tear = tear.max(pool_fill * 1.35);
@@ -1833,387 +1543,428 @@ impl EyeRenderer {
                         clamp((tear - 0.28) * 0.88, 0.0, 0.88),
                     );
                     out.reg = CellRegion::Meniscus;
-                    out.lum = clamp(tear * 0.68, 0.26, 0.94);
                     out.bg_factor = 0.24;
                 }
             }
-
-            if d_up < 0.022 && !matches!(out.reg, CellRegion::Catchlight) {
+            // Crisp clean waterline transition at bottom seam
+            if d_low < 0.018 && ap.t > 0.10 && ap.t < 0.92 {
+                let wl = (1.0 - sstep(0.0, 0.018, d_low)) * (PI * ap.t).fsin() * 0.58;
+                mix_rgb(&mut out.rgb, skin.waterline, wl);
+            }
+            // Subtle dark inner edge along upper lash line
+            if d_up < 0.022 && out.reg != CellRegion::Catchlight {
                 mix_rgb(&mut out.rgb, skin.lash, (1.0 - d_up / 0.022) * 0.65);
             }
-            return out;
-        }
-
-        // Masculine orbital skin, lids, tightline, wing & sculpted brow
-        let show_brow = params.brow_visible;
-        let brow_top = if show_brow {
-            rig.brow
-                .y0
-                .min(rig.brow.y1)
-                .min(rig.brow.y2)
-                .min(rig.brow.y3)
-                - rig.brow.base_thick
+            if d_edge < fc.edge_band * 0.95 {
+                out.needs_aa = true;
+                out.edge_mag = out.edge_mag.max(1.0 - d_edge / (fc.edge_band * 0.95));
+                let slope = if d_up < d_low {
+                    ap.upper_slope
+                } else {
+                    ap.lower_slope
+                };
+                let nl = h2(slope, 1.0);
+                out.norm_x = (if d_up < d_low { slope } else { -slope }) / nl;
+                out.norm_y = (if d_up < d_low { -1.0 } else { 1.0 }) / nl;
+            }
+            out.lum = luminance(out.rgb[0], out.rgb[1], out.rgb[2]);
         } else {
-            -0.55
-        };
-        let env_top = brow_top - 0.36;
-        let env_bot = 0.80;
-        let env_cy = (env_top + env_bot) * 0.5;
-        let env_rx = (rig.right_x - rig.left_x) * 0.96;
-        let env_ry = (env_bot - env_top) * 0.56;
-        let ex = (x - 0.05) / env_rx;
-        let ey = (y - env_cy) / env_ry;
-        let e2 = ex * ex + ey * ey;
-        let skin_alpha = if e2 >= 1.0 {
-            0.0
-        } else {
-            pow_unit(1.0 - sstep(0.32, 1.0, e2.sqrt()), 1.18)
-        };
-
-        if skin_alpha > 0.008 {
-            out.is_body = true;
-            out.alpha = skin_alpha;
-
-            let snx = clamp(ex * 0.62, -0.88, 0.88);
-            let sny = clamp(ey * 0.68, -0.88, 0.88);
-            let snz = (1.0 - snx * snx - sny * sny).max(0.14).sqrt();
-            let key = (snx * LIGHT_M[0] + sny * LIGHT_M[1] + snz * LIGHT_M[2]).max(0.0);
-            let mut sh = 0.60 + 0.38 * key;
-
-            let d_up = ap.upper - y;
-            let d_low = y - ap.lower;
-            let mut crease_line = 0.0;
-            let mut hood_shadow = 0.0;
-            let mut blush_amt = 0.0;
-            let span_env = if ap.in_range {
-                (PI * clamp(ap.t, 0.0, 1.0)).sin().max(0.0).powf(0.68)
+            // Human orbital skin, lids, lashes & sculpted eyebrow (`second-best-eye/`)
+            let show_brow = params.brow_visible && params.brow_strength > 0.02;
+            let brow_top = if show_brow {
+                rig.brow
+                    .y0
+                    .min(rig.brow.y1)
+                    .min(rig.brow.y2)
+                    .min(rig.brow.y3)
+                    - rig.brow.base_thick
             } else {
+                -0.55
+            };
+            let env_top = brow_top - 0.34;
+            let env_bot = 0.78;
+            let env_cy = (env_top + env_bot) * 0.5;
+            let env_rx = (rig.right_x - rig.left_x) * 0.92;
+            let env_ry = (env_bot - env_top) * 0.54;
+            let ex = (x - 0.05) / env_rx;
+            let ey = (y - env_cy) / env_ry;
+            let e_r2 = ex * ex + ey * ey;
+            let skin_alpha = if e_r2 >= 1.0 {
                 0.0
+            } else if e_r2 <= 0.42 * 0.42 {
+                1.0
+            } else {
+                (1.0 - sstep(0.42, 1.0, e_r2.sqrt())).fpow(1.12)
             };
 
-            if span_env > 0.004 {
-                let d_crease = y - ap.upper_crease;
-                let lid_open = 0.28 + 0.72 * pose.lid;
-                crease_line = gauss(d_crease, 0.018) * span_env * lid_open;
-                if d_up >= 0.0 {
-                    let lid_band = (ap.upper - ap.upper_crease).max(0.05);
-                    if d_crease >= 0.0 {
-                        let p = clamp(d_crease / lid_band, 0.0, 1.0);
-                        sh += span_env * pose.lid * (0.14 * (PI * p).sin() - 0.16 * p * p);
-                    } else {
-                        let above = -d_crease;
-                        hood_shadow =
-                            gauss(above - 0.04, 0.14) * span_env * rig.hood_depth * 0.34 * lid_open;
-                        sh -= hood_shadow;
-                        sh += gauss(above - 0.22, 0.18) * span_env * 0.14 * lid_open;
+            if skin_alpha > 0.008 {
+                out.is_body = true;
+                out.alpha = skin_alpha;
+
+                let snx = clamp(ex * 0.62, -0.88, 0.88);
+                let sny = clamp(ey * 0.68, -0.88, 0.88);
+                let snz = (1.0 - snx * snx - sny * sny).max(0.14).sqrt();
+                let key = (snx * fc.light[0] + sny * fc.light[1] + snz * fc.light[2]).max(0.0);
+
+                let mut sh = 0.60 + 0.38 * key;
+                let d_up = ap.upper - y;
+                let d_low = y - ap.lower;
+                let mut crease_line = 0.0f32;
+                let mut hood_shadow = 0.0f32;
+                let mut blush_amt = 0.0f32;
+
+                let span_env = if ap.in_range {
+                    (PI * clamp(ap.t, 0.0, 1.0)).fsin().max(0.0).fpow(0.68)
+                } else {
+                    0.0
+                };
+                if span_env > 0.004 {
+                    let d_crease = y - ap.upper_crease;
+                    let lid_open = 0.28 + 0.72 * pose.lid;
+                    crease_line = gauss(d_crease, 0.018) * span_env * lid_open;
+                    if d_up >= 0.0 {
+                        let lid_band = (ap.upper - ap.upper_crease).max(0.05);
+                        if d_crease >= 0.0 {
+                            let p = clamp(d_crease / lid_band, 0.0, 1.0);
+                            sh += span_env * pose.lid * (0.14 * (PI * p).fsin() - 0.16 * p * p);
+                        } else {
+                            let above = -d_crease;
+                            hood_shadow = gauss(above - 0.04, 0.14)
+                                * span_env
+                                * rig.hood_depth
+                                * 0.34
+                                * lid_open;
+                            sh -= hood_shadow;
+                            sh += gauss(above - 0.22, 0.18) * span_env * 0.14 * lid_open;
+                        }
                     }
+                    if d_low > 0.0 {
+                        let cushion_center = ((ap.lower_crease - ap.lower) * 0.45).max(0.05);
+                        sh += gauss(d_low - cushion_center, 0.065) * span_env * 0.07
+                            - gauss(y - ap.lower_crease, 0.028) * span_env * 0.09;
+                    }
+                    if d_up > -0.02 {
+                        blush_amt =
+                            gauss(d_up - 0.06, 0.11) * sstep(0.22, 0.88, ap.t) * span_env * 0.10;
+                    }
+                    if d_low > 0.0 {
+                        blush_amt = blush_amt.max(
+                            gauss(d_low - 0.035, 0.065)
+                                * (0.3 + 0.7 * sstep(0.45, 0.92, ap.t))
+                                * span_env
+                                * 0.06,
+                        );
+                    }
+                    sh -= gauss(d_up - 0.012, 0.042) * span_env * (0.12 + 0.08 * pose.lid);
+                    sh -= gauss(d_low - 0.012, 0.034) * span_env * 0.09;
                 }
-                if d_low > 0.0 {
-                    let cushion_c = ((ap.lower_crease - ap.lower) * 0.45).max(0.05);
-                    sh += gauss(d_low - cushion_c, 0.065) * span_env * 0.07
-                        - gauss(y - ap.lower_crease, 0.028) * span_env * 0.09;
-                }
-                if d_up > -0.02 {
-                    blush_amt =
-                        gauss(d_up - 0.06, 0.11) * sstep(0.22, 0.88, ap.t) * span_env * 0.10;
-                }
-                if d_low > 0.0 {
-                    blush_amt = blush_amt.max(
-                        gauss(d_low - 0.035, 0.065)
-                            * (0.3 + 0.7 * sstep(0.45, 0.92, ap.t))
-                            * span_env
-                            * 0.06,
+
+                // Closed-lid corneal bulge (REM dream movement)
+                if pose.lid < 0.45 && y < ap.lower + 0.04 {
+                    let bulge = gauss(
+                        h2(
+                            (x - f[0] * 0.44) / 0.56,
+                            (y - (ap.upper - 0.22) - f[1] * 0.24) / 0.34,
+                        ),
+                        1.0,
                     );
+                    let closed_shade = gauss(y - (ap.upper - 0.02), 0.12) * span_env * 0.08;
+                    sh += (1.0 - pose.lid / 0.45) * (bulge * 0.16 - closed_shade);
                 }
-                sh -= gauss(d_up - 0.012, 0.042) * span_env * (0.12 + 0.08 * pose.lid);
-                sh -= gauss(d_low - 0.012, 0.034) * span_env * 0.09;
-            }
 
-            if pose.lid < 0.45 && y < ap.lower + 0.04 {
-                let bulge = gauss(
-                    h2(
-                        (x - fc.f[0] * 0.44) / 0.56,
-                        (y - (ap.upper - 0.22) - fc.f[1] * 0.24) / 0.34,
-                    ),
-                    1.0,
-                );
-                let closed_shade = gauss(y - (ap.upper - 0.02), 0.12) * span_env * 0.08;
-                sh += (1.0 - pose.lid / 0.45) * (bulge * 0.16 - closed_shade);
-            }
+                let dx_out = x - rig.right_x;
+                if dx_out > -0.06 && dx_out < 0.30 {
+                    let wt = sstep(-0.06, 0.04, dx_out) * (1.0 - sstep(0.06, 0.30, dx_out));
+                    let dy_out = y - (rig.outer_y - dx_out.max(0.0) * 0.12);
+                    let tail_shade = gauss(dy_out, 0.07) * wt * 0.14;
+                    blush_amt = blush_amt.max(tail_shade);
+                    sh -= tail_shade * 0.45;
+                }
 
-            let dx_out = x - rig.right_x;
-            if dx_out > -0.06 && dx_out < 0.30 {
-                let wt = sstep(-0.06, 0.04, dx_out) * (1.0 - sstep(0.06, 0.30, dx_out));
-                let dy_out = y - (rig.outer_y - dx_out.max(0.0) * 0.12);
-                let tail_shade = gauss(dy_out, 0.07) * wt * 0.14;
-                blush_amt = blush_amt.max(tail_shade);
-                sh -= tail_shade * 0.45;
-            }
+                let grain = (vnoise(x * 9.0 + 11.3, y * 9.0 + 5.7) - 0.5) * 0.028 * detail;
+                sh = clamp(sh + grain, 0.22, 1.16);
 
-            let grain = (vnoise(x * 9.0 + 11.3, y * 9.0 + 5.7) - 0.5) * 0.028 * fc.detail;
-            sh = clamp(sh + grain, 0.22, 1.16);
-
-            if sh < 0.45 {
-                out.rgb = skin.deep;
-                mix_rgb(&mut out.rgb, skin.shadow, sh / 0.45);
-            } else if sh < 0.78 {
-                out.rgb = skin.shadow;
-                mix_rgb(&mut out.rgb, skin.base, (sh - 0.45) / 0.33);
-            } else {
-                out.rgb = skin.base;
-                mix_rgb(
-                    &mut out.rgb,
-                    skin.light,
-                    clamp((sh - 0.78) / 0.28, 0.0, 1.0),
-                );
-                if sh > 1.0 {
+                if sh < 0.45 {
+                    out.rgb = skin.deep;
+                    mix_rgb(&mut out.rgb, skin.shadow, sh / 0.45);
+                } else if sh < 0.78 {
+                    out.rgb = skin.shadow;
+                    mix_rgb(&mut out.rgb, skin.base, (sh - 0.45) / 0.33);
+                } else {
+                    out.rgb = skin.base;
                     mix_rgb(
                         &mut out.rgb,
-                        skin.highlight,
-                        clamp((sh - 1.0) * 3.0, 0.0, 0.65),
+                        skin.light,
+                        clamp((sh - 0.78) / 0.28, 0.0, 1.0),
                     );
-                }
-            }
-
-            mix_rgb(&mut out.rgb, skin.blush, clamp(blush_amt, 0.0, 0.42));
-            mix_rgb(
-                &mut out.rgb,
-                skin.crease,
-                clamp(crease_line * 0.78, 0.0, 0.85),
-            );
-            mix_rgb(
-                &mut out.rgb,
-                skin.shadow,
-                clamp(hood_shadow * 0.65, 0.0, 0.55),
-            );
-            if prof.sparkle > 0.2 && prof.tear_rate < 0.1 {
-                let cheek_blush = prof.sparkle
-                    * (0.14 + prof.heart_weight * 0.10)
-                    * (1.0 - sstep(0.1, 0.7, h2(x * 0.6, (y - 0.22) * 1.1)));
-                mix_rgb(&mut out.rgb, skin.blush, clamp(cheek_blush, 0.0, 0.36));
-            }
-
-            let mut liner_cov = 0.0f32;
-            let mut liner_dx = 1.0f32;
-            let mut liner_dy = 0.0f32;
-            let ew = clamp(params.eyeliner_weight, 0.2, 1.6);
-
-            if ap.in_range {
-                let ut = clamp(ap.t, 0.0, 1.0);
-                let lid_thin = lerp(0.66, 1.0, pose.lid);
-                let u_thick = lerp(0.026, 0.056, sstep(0.02, 0.38, ut))
-                    * (1.0 - 0.22 * sstep(0.84, 1.0, ut))
-                    * lid_thin
-                    * ew;
-                if d_up >= -0.012 && d_up < u_thick * 1.45 {
-                    let lc = 1.0
-                        - sstep(
-                            u_thick * 0.48,
-                            u_thick * 1.25,
-                            (d_up - u_thick * 0.36).abs(),
+                    if sh > 0.96 || (skin.ultra_dark && sh > 0.88) {
+                        mix_rgb(
+                            &mut out.rgb,
+                            skin.highlight,
+                            clamp((sh - 0.96) * 2.8, 0.0, 0.72),
                         );
-                    if lc > 0.05 {
-                        liner_cov = liner_cov.max(lc * (0.88 + 0.12 * sstep(0.12, 0.65, ut)));
-                        liner_dy = ap.upper_slope;
                     }
                 }
-                let l_thick = 0.018 * ew;
-                let l_vis = 0.52 * sstep(0.16, 0.78, ut);
-                if d_low >= -0.008 && d_low < l_thick * 1.65 && l_vis > 0.05 && pose.lid > 0.08 {
-                    let lc = (1.0 - sstep(l_thick * 0.32, l_thick * 1.38, d_low)) * l_vis;
-                    if lc > liner_cov {
-                        liner_cov = lc;
-                        liner_dy = ap.lower_slope;
+                mix_rgb(&mut out.rgb, skin.blush, clamp(blush_amt, 0.0, 0.42));
+                mix_rgb(
+                    &mut out.rgb,
+                    skin.crease,
+                    clamp(crease_line * 0.78, 0.0, 0.85),
+                );
+                mix_rgb(
+                    &mut out.rgb,
+                    skin.shadow,
+                    clamp(hood_shadow * 0.65, 0.0, 0.55),
+                );
+                // Subtle specular rim on ultra-dark / stylized-black skins so eyelid creases read cleanly
+                if skin.ultra_dark && span_env > 0.05 {
+                    let rim_hi = gauss(y - (ap.upper - 0.065), 0.04) * span_env * 0.34
+                        + gauss(y - (ap.upper_crease - 0.03), 0.03) * span_env * 0.28;
+                    mix_rgb(&mut out.rgb, skin.highlight, clamp(rim_hi, 0.0, 0.55));
+                }
+                if prof.sparkle > 0.2 && prof.tear_rate < 0.1 {
+                    let b_w = prof.sparkle
+                        * 0.16
+                        * (1.0 - sstep(0.1, 0.7, h2(x * 0.6, (y - 0.22) * 1.1)));
+                    mix_rgb(&mut out.rgb, skin.blush, b_w);
+                }
+
+                // Crisp dark upper & lower lash line + subtle outer wing
+                let mut liner_cov = 0.0f32;
+                let mut liner_dx = 1.0f32;
+                let mut liner_dy = 0.0f32;
+                let ew = params.eyeliner_weight;
+                if ap.in_range && ew > 0.05 {
+                    let u_t = clamp(ap.t, 0.0, 1.0);
+                    let lid_thin = lerp(0.66, 1.0, pose.lid);
+                    let u_thick = lerp(0.026, 0.056, sstep(0.02, 0.38, u_t))
+                        * (1.0 - 0.22 * sstep(0.84, 1.0, u_t))
+                        * lid_thin
+                        * ew;
+                    if d_up >= -0.012 && d_up < u_thick * 1.45 {
+                        let lc = 1.0
+                            - sstep(
+                                u_thick * 0.48,
+                                u_thick * 1.25,
+                                (d_up - u_thick * 0.36).abs(),
+                            );
+                        if lc > 0.05 {
+                            liner_cov = liner_cov.max(lc * (0.88 + 0.12 * sstep(0.12, 0.65, u_t)));
+                            liner_dx = 1.0;
+                            liner_dy = ap.upper_slope;
+                            out.needs_aa = true;
+                        }
+                    }
+                    let l_thick = 0.018 * ew;
+                    let l_vis = 0.52 * sstep(0.16, 0.78, u_t);
+                    if d_low >= -0.008 && d_low < l_thick * 1.65 && l_vis > 0.05 && pose.lid > 0.08
+                    {
+                        let lc = (1.0 - sstep(l_thick * 0.32, l_thick * 1.38, d_low)) * l_vis;
+                        if lc > liner_cov {
+                            liner_cov = lc;
+                            liner_dx = 1.0;
+                            liner_dy = ap.lower_slope;
+                        }
+                    }
+                    if u_t < 0.09 && d_up.abs().min(d_low.abs()) < 0.024 {
+                        liner_cov = liner_cov.max(0.68 * (1.0 - u_t / 0.09));
                     }
                 }
-                if ut < 0.09 && d_up.abs().min(d_low.abs()) < 0.024 {
-                    liner_cov = liner_cov.max(0.68 * (1.0 - ut / 0.09));
-                }
-            }
-
-            let dx_w = x - rig.right_x;
-            if (-0.04..0.15).contains(&dx_w) {
-                let lid_thin = lerp(0.66, 1.0, pose.lid);
-                let wt = clamp((dx_w + 0.04) / 0.17, 0.0, 1.0);
-                let w_start = 0.036 * lid_thin * ew;
-                let w_y = rig.u3.y - w_start * 0.32 * (1.0 - wt) - wt * 0.022;
-                let w_thick = w_start * (1.0 - wt).powf(1.25);
-                let wy = (y - w_y).abs();
-                if wy < w_thick * 1.35 {
-                    let wc = (1.0 - sstep(w_thick * 0.28, w_thick * 1.28, wy)) * (1.0 - wt * 0.18);
-                    if wc > liner_cov {
-                        liner_cov = wc;
-                        liner_dx = 1.0;
-                        liner_dy = -0.18;
+                let dx_w = x - rig.right_x;
+                if ew > 0.05 && (-0.04..0.15).contains(&dx_w) {
+                    let lid_thin = lerp(0.66, 1.0, pose.lid);
+                    let wt = clamp((dx_w + 0.04) / 0.17, 0.0, 1.0);
+                    let w_start = 0.036 * lid_thin * ew;
+                    let wing_y = rig.u3.y - w_start * 0.32 * (1.0 - wt) - wt * 0.022;
+                    let wing_thick = w_start * (1.0 - wt).fpow(1.25);
+                    let wy = (y - wing_y).abs();
+                    if wy < wing_thick * 1.35 {
+                        let wc = (1.0 - sstep(wing_thick * 0.28, wing_thick * 1.28, wy))
+                            * (1.0 - wt * 0.18);
+                        if wc > liner_cov {
+                            liner_cov = wc;
+                            liner_dx = 1.0;
+                            liner_dy = -0.18;
+                        }
                     }
                 }
-            }
-
-            if liner_cov > 0.06 {
-                mix_rgb(&mut out.rgb, skin.lash, clamp(liner_cov * 0.96, 0.0, 0.98));
-            }
-
-            let mut brow_cov = 0.0f32;
-            let mut brow_dx = 1.0f32;
-            let mut brow_dy = 0.0f32;
-            if show_brow {
-                let (bc, bdx, bdy, bt) = masculine_brow_coverage(x, y, &rig);
-                if bc > 0.03 {
-                    let diag = x * 0.88 + y * 0.48;
-                    let fine = vnoise(diag * 34.0 + bt * 4.0, y * 14.0);
-                    let hair = 0.86 + 0.14 * fine;
-                    let head_f = lerp(0.58, 1.0, sstep(0.02, 0.24, bt));
-                    brow_cov = clamp(
-                        bc * hair * head_f * clamp(params.brow_strength, 0.2, 1.2),
-                        0.0,
-                        0.95,
-                    );
-                    brow_dx = bdx;
-                    brow_dy = bdy;
-                    mix_rgb(&mut out.rgb, skin.brow, brow_cov);
+                if liner_cov > 0.06 {
+                    mix_rgb(&mut out.rgb, skin.lash, clamp(liner_cov * 0.96, 0.0, 0.98));
                 }
-            }
 
-            let scov = if self.strand_kind[si] == 3 {
-                self.strand_cov[si]
-            } else {
-                0.0
-            };
-            if scov > 0.08 {
-                mix_rgb(&mut out.rgb, skin.lash, clamp(scov * 0.92, 0.0, 0.96));
-            }
+                // Sculpted masculine eyebrow (`brow_coverage_at`)
+                let mut brow_cov = 0.0f32;
+                let mut brow_dx = 1.0f32;
+                let mut brow_dy = 0.0f32;
+                if show_brow {
+                    let (bc, bdx, bdy, bt) = brow_coverage_at(x, y, &rig.brow);
+                    if bc > 0.03 {
+                        let diag = x * 0.88 + y * 0.48;
+                        let fine = vnoise(diag * 34.0 + bt * 4.0, y * 14.0);
+                        let hair = 0.86 + 0.14 * fine;
+                        let head_feather = lerp(0.58, 1.0, sstep(0.02, 0.24, bt));
+                        brow_cov = clamp(
+                            bc * hair * head_feather * 0.92 * params.brow_strength,
+                            0.0,
+                            0.95,
+                        );
+                        brow_dx = bdx;
+                        brow_dy = bdy;
+                        mix_rgb(&mut out.rgb, skin.brow, brow_cov);
+                    }
+                }
 
-            let edge_fade = skin_alpha.powf(0.92);
-            scale_rgb(&mut out.rgb, edge_fade);
-            out.lum = luma(out.rgb);
-            if liner_cov > 0.36 || scov > 0.34 {
-                out.reg = CellRegion::Lash;
-                out.dir_x = if scov > 0.34 {
-                    self.strand_dx[si]
+                // Rasterized curved eyelashes
+                let scov = if self.strand_kind[s_idx] == 3 {
+                    self.strand_cov[s_idx]
                 } else {
-                    liner_dx
+                    0.0
                 };
-                out.dir_y = if scov > 0.34 {
-                    self.strand_dy[si]
-                } else {
-                    liner_dy
-                };
-                out.contrast = liner_cov.max(scov);
-                out.bg_factor = 0.42 * edge_fade;
-                out.fg_boost = 1.1;
-            } else if brow_cov > 0.30 {
-                out.reg = CellRegion::Brow;
-                out.dir_x = brow_dx;
-                out.dir_y = brow_dy;
-                out.contrast = brow_cov;
-                out.bg_factor = 0.38 * edge_fade;
-                out.fg_boost = 1.05;
-            } else if crease_line > 0.46 {
-                out.reg = CellRegion::Sulcus;
-                out.dir_x = 1.0;
-                out.dir_y = ap.upper_slope;
-                out.bg_factor = 0.28 * edge_fade;
-            } else {
-                out.reg = CellRegion::Skin;
-                out.bg_factor = 0.28 * edge_fade;
-                out.fg_boost = 1.04;
-            }
-        } else {
-            let sp = self.spore_cov[si];
-            if sp > 0.16 {
-                let sv = (0.42 + sp * 0.58) * 0.62;
+                if scov > 0.08 {
+                    mix_rgb(&mut out.rgb, skin.lash, clamp(scov * 0.92, 0.0, 0.96));
+                }
+
+                let edge_fade = skin_alpha.fpow(0.92);
                 out.rgb = [
-                    lerp(iris.light[0], 210.0, 0.45) * sv,
-                    lerp(iris.light[1], 210.0, 0.45) * sv,
-                    lerp(iris.light[2], 220.0, 0.45) * sv,
+                    lerp(fc.void_bg[0], out.rgb[0], edge_fade),
+                    lerp(fc.void_bg[1], out.rgb[1], edge_fade),
+                    lerp(fc.void_bg[2], out.rgb[2], edge_fade),
                 ];
-                out.reg = CellRegion::Spore;
-                out.lum = sp * 0.56;
-                out.alpha = sp * 0.48;
+                out.lum = luminance(out.rgb[0], out.rgb[1], out.rgb[2]);
+                if liner_cov > 0.36 || scov > 0.34 {
+                    out.reg = CellRegion::Lash;
+                    out.dir_x = if scov > 0.34 {
+                        self.strand_dx[s_idx]
+                    } else {
+                        liner_dx
+                    };
+                    out.dir_y = if scov > 0.34 {
+                        self.strand_dy[s_idx]
+                    } else {
+                        liner_dy
+                    };
+                    out.contrast = liner_cov.max(scov);
+                    out.bg_factor = 0.42 * edge_fade;
+                    out.fg_boost = 1.1;
+                } else if brow_cov > 0.30 {
+                    out.reg = CellRegion::Brow;
+                    out.dir_x = brow_dx;
+                    out.dir_y = brow_dy;
+                    out.contrast = brow_cov;
+                    out.bg_factor = 0.38 * edge_fade;
+                    out.fg_boost = 1.05;
+                } else if crease_line > 0.46 {
+                    out.reg = CellRegion::Sulcus;
+                    out.dir_x = 1.0;
+                    out.dir_y = ap.upper_slope;
+                    out.bg_factor = 0.28 * edge_fade;
+                } else {
+                    out.reg = CellRegion::Skin;
+                    out.bg_factor = 0.28 * edge_fade;
+                    out.fg_boost = 1.04;
+                }
             }
+        }
+
+        if !self.tear_anchors.is_empty() {
+            self.apply_tears(x, y, &mut out, refl, fc.is_pixel, fc.aa);
         }
         out
     }
 
-    /// FEMININE — Verbatim shader port of `3d-best-eye/src/eye/renderer.ts` (Anime-Inspired Realism).
-    fn shade_feminine(
+    // =========================================================================
+    // 2. FEMININE — Faithful port of `3d-best-eye/` Anime-Inspired Realism
+    // =========================================================================
+    #[allow(clippy::too_many_arguments)]
+    fn shade_feminine_sample(
         &self,
         x: f32,
         y: f32,
-        si: usize,
+        s_idx: usize,
         ap: &ApertureSlice,
         pose: &EyePose,
         config: &EyeConfig,
-        fc: &FrameCtx<'_>,
+        params: &AnatomyParams,
+        fc: &FrameCtx,
     ) -> SampleOut {
         let mut out = SampleOut {
             rgb: fc.void_bg,
-            reg: CellRegion::Void,
-            dir_x: 1.0,
-            fg_boost: 1.0,
-            ..Default::default()
+            ..SampleOut::default()
         };
         let prof = &pose.profile;
-        let iris = fc.iris;
         let skin = &fc.skin;
-        let params = fc.params;
-        let is_love = prof.warm_glow > 0.25 || prof.heart_weight > 0.1;
+        let iris = &fc.iris;
+        let f = fc.f;
+        let r_ax = fc.r_ax;
+        let d_ax = fc.d_ax;
+        let is_love = fc.is_love_clean;
+        let refl = fc.reflections;
+        let detail = fc.detail;
 
-        let vx = (x - 0.04) / 2.05;
-        let vy = (y + 0.18) / 1.26;
-        let v2 = vx * vx + vy * vy;
-        let max_vr = if fc.is_pixel { 1.0 } else { 0.88 };
-        let lcov_early = self.strand_cov[si];
-        if v2 >= max_vr * max_vr && lcov_early <= 0.02 {
+        let vx = (x - 0.04) * (1.0 / 2.05);
+        let vy = (y + 0.18) * (1.0 / 1.26);
+        let v_r2 = vx * vx + vy * vy;
+        let (v_lo, v_hi, v_exp) = if fc.is_pixel {
+            (0.34, 1.0, 1.22)
+        } else {
+            (0.24, 0.88, 1.35)
+        };
+        let frame_alpha = if v_r2 >= v_hi * v_hi {
+            0.0
+        } else if v_r2 <= v_lo * v_lo {
+            1.0
+        } else {
+            (1.0 - sstep(v_lo, v_hi, v_r2.sqrt())).fpow(v_exp)
+        };
+
+        let lcov_early = self.strand_cov[s_idx];
+        if frame_alpha <= 0.008 && lcov_early <= 0.02 && self.tear_anchors.is_empty() {
             return out;
         }
-        let v_rad = v2.sqrt();
-        let raw_fade = 1.0 - sstep(if fc.is_pixel { 0.34 } else { 0.24 }, max_vr, v_rad);
-        let frame_alpha = pow_unit(raw_fade, if fc.is_pixel { 1.22 } else { 1.35 });
-
-        if frame_alpha <= 0.008 && lcov_early <= 0.02 {
-            return out;
-        }
-        out.alpha = frame_alpha;
 
         let in_eye = ap.in_range && pose.lid > 0.025 && y > ap.upper && y < ap.lower;
 
         if frame_alpha > 0.008 {
             out.is_body = true;
+            out.alpha = if in_eye { 1.0 } else { frame_alpha };
 
             if in_eye {
                 let d_up = y - ap.upper;
                 let d_low = ap.lower - y;
                 let d_edge = d_up.min(d_low);
 
+                // Smooth 3D sculpted sclera
                 let nx = clamp(x / 1.28, -0.96, 0.96);
                 let ny = clamp((y - 0.02) / 0.98, -0.96, 0.96);
                 let nz = (1.0 - nx * nx * 0.68 - ny * ny * 0.58).max(0.08).sqrt();
-                let diff = (nx * LIGHT_F[0] + ny * LIGHT_F[1] + nz * LIGHT_F[2]).max(0.0);
+                let diff = (nx * fc.light[0] + ny * fc.light[1] + nz * fc.light[2]).max(0.0);
 
                 let mut sh = 0.72 + 0.28 * diff;
-                sh -= 0.44 * (-d_up / 0.13).exp();
-                sh -= 0.12 * (-d_low / 0.065).exp();
+                sh -= 0.44 * (-d_up / 0.13).fexp();
+                sh -= 0.12 * (-d_low / 0.065).fexp();
                 sh -= 0.24 * sstep(0.62, 1.24, x.abs());
                 sh += 0.04 * gauss(y - 0.14, 0.22);
 
-                out.rgb = skin.sclera;
-                let s_cl = clamp(sh, 0.26, 1.0);
-                scale_rgb(&mut out.rgb, s_cl);
+                let scl = clamp(sh, 0.26, 1.0);
+                out.rgb = [
+                    skin.sclera[0] * scl,
+                    skin.sclera[1] * scl,
+                    skin.sclera[2] * scl,
+                ];
                 mix_rgb(
                     &mut out.rgb,
                     skin.sclera_shadow,
-                    clamp((0.92 - s_cl) * 0.62, 0.0, 0.65),
+                    clamp((0.92 - scl) * 0.62, 0.0, 0.65),
                 );
 
                 let vein_amt = if is_love {
-                    0.01
+                    0.0
                 } else {
                     prof.vein_flush * params.capillaries
                 };
-                let med_c = 1.0 - sstep(0.04, 0.22, ap.t);
-                let lat_c = sstep(0.84, 1.0, ap.t);
-                let corner = (med_c * 0.85).max(lat_c * 0.6);
+                let med_corner = 1.0 - sstep(0.04, 0.22, ap.t);
+                let lat_corner = sstep(0.84, 1.0, ap.t);
+                let corner = (med_corner * 0.85).max(lat_corner * 0.60);
                 mix_rgb(&mut out.rgb, skin.blush, corner * 0.18);
                 mix_rgb(
                     &mut out.rgb,
@@ -2231,12 +1982,8 @@ impl EyeRenderer {
                 out.bg_factor = 0.28;
                 out.fg_boost = 1.04;
 
-                let vcov = self.vein_cov[si];
-                let rage_cap = if prof.vein_flush > 0.65 {
-                    (prof.vein_flush - 0.65) * 1.45
-                } else {
-                    0.0
-                };
+                let vcov = self.vein_cov[s_idx];
+                let rage_cap = (prof.vein_flush - 0.65).max(0.0) * 1.45;
                 let eff_cap = params.capillaries.max(if params.capillaries > 0.05 {
                     rage_cap
                 } else {
@@ -2254,13 +2001,13 @@ impl EyeRenderer {
                     }
                     if va > 0.28 {
                         out.reg = CellRegion::Vein;
-                        out.dir_x = self.vein_dx[si];
-                        out.dir_y = self.vein_dy[si];
+                        out.dir_x = self.vein_dx[s_idx];
+                        out.dir_y = self.vein_dy[s_idx];
                         out.contrast = va;
                     }
                 }
 
-                // Medial caruncle
+                // Delicate medial caruncle
                 let car_t = ap.t / 0.115;
                 if car_t < 1.05 {
                     let car_mask = (1.0 - sstep(0.45, 1.0, car_t))
@@ -2273,21 +2020,21 @@ impl EyeRenderer {
                         0.0
                     };
                     if car_a > 0.02 {
-                        let c_shade = 0.72 - 0.34 * 0.35 * (-d_up / 0.12).exp();
-                        let k = clamp(0.76 + c_shade * 0.28, 0.45, 1.08);
+                        let c_shade = 0.72 - 0.34 * 0.35 * (-d_up / 0.12).fexp();
+                        let cm = clamp(0.76 + c_shade * 0.28, 0.45, 1.08);
                         mix_rgb(
                             &mut out.rgb,
                             [
-                                skin.caruncle[0] * k,
-                                skin.caruncle[1] * k,
-                                skin.caruncle[2] * k,
+                                skin.caruncle[0] * cm,
+                                skin.caruncle[1] * cm,
+                                skin.caruncle[2] * cm,
                             ],
                             car_a * 0.92,
                         );
                         let c_glint = gauss(
                             h2((car_t - 0.36) / 0.22, (y - ap.midline - 0.01) / 0.022),
                             1.0,
-                        ) * fc.refl
+                        ) * refl
                             * 0.82;
                         mix_rgb(&mut out.rgb, C_WHITE, clamp(c_glint * car_a, 0.0, 0.85));
                         if car_a > 0.48 {
@@ -2296,44 +2043,46 @@ impl EyeRenderer {
                     }
                 }
 
-                // Recessed 3D Feminine Showstopping Jewel Iris (verbatim `3d-best-eye/`)
-                let fz = fc.f[2].max(0.26);
-                let y_rel = y - IRIS_OFFSET_Y_FEM;
-                let z = (IRIS_D_FEM - fc.f[0] * x - fc.f[1] * y_rel) / fz;
-                let px = x - fc.f[0] * IRIS_D_FEM;
-                let py = y_rel - fc.f[1] * IRIS_D_FEM;
-                let pz = z - fc.f[2] * IRIS_D_FEM;
-                let ia = px * fc.r_ax[0] + py * fc.r_ax[1] + pz * fc.r_ax[2];
-                let ib = px * fc.d_ax[0] + py * fc.d_ax[1] + pz * fc.d_ax[2];
+                // 3D recessed showstopping Feminine Anime-Realist Jewel Iris (`3d-best-eye/`)
+                let fz = f[2].max(0.26);
+                let y_rel = y - fc.iris_y_off;
+                let z = (fc.iris_d - f[0] * x - f[1] * y_rel) / fz;
+                let px = x - f[0] * fc.iris_d;
+                let py = y_rel - f[1] * fc.iris_d;
+                let pz = z - f[2] * fc.iris_d;
+                let ia = px * r_ax[0] + py * r_ax[1] + pz * r_ax[2];
+                let ib = px * d_ax[0] + py * d_ax[1] + pz * d_ax[2];
                 let ib_scaled = ib / fc.iris_oval;
                 let rr = h2(ia, ib_scaled);
                 let rn = rr / fc.iris_r;
                 let un = ia / fc.iris_r;
                 let vn = ib_scaled / fc.iris_r;
-                let i_theta = ib_scaled.atan2(ia);
+                let i_theta = ib_scaled.fatan2(ia);
 
                 if (0.96..1.16).contains(&rn) {
-                    scale_rgb(&mut out.rgb, 1.0 - 0.20 * gauss(rn - 1.03, 0.06));
+                    let s = 1.0 - 0.20 * gauss(rn - 1.03, 0.06);
+                    out.rgb = [out.rgb[0] * s, out.rgb[1] * s, out.rgb[2] * s];
                 }
 
                 if rn < 1.045 {
                     let s_rgb = out.rgb;
-                    let ps = evaluate_pupil(
+                    let pe = pupil_field_ex(
                         un,
                         vn,
                         i_theta,
-                        (pose.pupil * 1.04).min(0.89),
+                        clamp(pose.pupil * 1.04, 0.14, 0.94),
                         prof,
                         pose.time,
                         AnatomyId::Feminine,
                         params.pupil_shape,
-                        config,
+                        config.rage_slit_strength,
+                        config.feline_lenticular,
+                        &config.heart,
                     );
-                    let pf = ps.pf;
-
+                    let pf = pe.pf;
                     let lid_sh = clamp(
-                        1.0 - 0.56 * (-d_up.max(0.0) / 0.145).exp()
-                            - 0.10 * (-d_low.max(0.0) / 0.06).exp(),
+                        1.0 - 0.56 * (-d_up.max(0.0) / 0.145).fexp()
+                            - 0.10 * (-d_low.max(0.0) / 0.06).fexp(),
                         0.24,
                         1.0,
                     );
@@ -2346,7 +2095,7 @@ impl EyeRenderer {
                     };
                     let iris_mix = sstep(1.0 - pupil_aa, 1.0 + pupil_aa, pf);
 
-                    // Pupil interior
+                    // Glassy jewel depth inside feminine pupil
                     let mut p_rgb = [
                         iris.limbus[0] * 0.36,
                         iris.limbus[1] * 0.36,
@@ -2384,8 +2133,8 @@ impl EyeRenderer {
                         let d_in = (pf - 1.0).max(0.0);
                         let d_out = (1.0 - rn).max(0.001);
                         let tr = clamp(d_in / (d_in + d_out * 0.88), 0.0, 1.0);
-                        let wob = 0.028 * (i_theta * 6.0 + tr * 4.5).sin()
-                            + 0.015 * (i_theta * 13.0 - tr * 6.5).sin();
+                        let wob = 0.028 * (i_theta * 6.0 + tr * 4.5).fsin()
+                            + 0.015 * (i_theta * 13.0 - tr * 6.5).fsin();
                         let th = i_theta + twist * (1.0 - tr * 0.7) + wob * (1.0 - tr * 0.45);
 
                         let v_grad = clamp((vn + 0.85) / 1.7, 0.0, 1.0);
@@ -2398,10 +2147,10 @@ impl EyeRenderer {
                             sstep(0.62, 0.96, rn) * (0.55 - 0.18 * v_grad),
                         );
 
-                        let f1 = (th * 68.0 + 1.8 * (i_theta * 11.0 + tr * 6.0).sin()).sin();
-                        let f2 = (th * 34.0 - 1.5 * (i_theta * 7.0 - tr * 4.8).sin()).sin();
-                        let petal = (i_theta * 14.0 + 0.9 * (i_theta * 5.0 + 0.6).sin()).sin();
-                        fibre = (f1 * 0.34 + f2 * 0.38 + petal * 0.28) * (0.7 + 0.38 * fc.detail);
+                        let f1 = (th * 68.0 + 1.8 * (i_theta * 11.0 + tr * 6.0).fsin()).fsin();
+                        let f2 = (th * 34.0 - 1.5 * (i_theta * 7.0 - tr * 4.8).fsin()).fsin();
+                        let petal = (i_theta * 14.0 + 0.9 * (i_theta * 5.0 + 0.6).fsin()).fsin();
+                        fibre = (f1 * 0.34 + f2 * 0.38 + petal * 0.28) * (0.7 + 0.38 * detail);
                         if fibre > 0.0 {
                             mix_rgb(
                                 &mut i_rgb,
@@ -2417,7 +2166,7 @@ impl EyeRenderer {
                         }
 
                         let col_r =
-                            0.28 + 0.036 * (i_theta * 18.0 + 1.2 * (i_theta * 6.0).sin()).sin();
+                            0.28 + 0.036 * (i_theta * 18.0 + 1.2 * (i_theta * 6.0).fsin()).fsin();
                         col_bump = gauss(tr - col_r, 0.055);
                         mix_rgb(
                             &mut i_rgb,
@@ -2425,12 +2174,12 @@ impl EyeRenderer {
                             col_bump * 0.52 * (0.65 + 0.5 * v_grad) * glow,
                         );
                         mix_rgb(&mut i_rgb, iris.limbus, gauss(tr, 0.055) * 0.42);
+
                         let mid_ring = gauss(rn - 0.68, 0.06) * (0.35 + 0.65 * v_grad);
                         mix_rgb(&mut i_rgb, iris.light, mid_ring * 0.24 * glow);
 
-                        // Glowing translucent lower caustic crescent
                         let caustic_angle = clamp(sa * 0.88 + ca * 0.22, 0.0, 1.0);
-                        let caustic_arc = caustic_angle.powf(1.65)
+                        let caustic_arc = caustic_angle.fpow(1.65)
                             * gauss(rn - 0.58, 0.22)
                             * sstep(0.06, 0.42, tr);
                         let caustic_str = caustic_arc * prof.iris_caustic * glow * 0.68;
@@ -2442,18 +2191,18 @@ impl EyeRenderer {
                                 i_rgb[2] = (i_rgb[2] + 10.0 * caustic_str).min(255.0);
                             }
                         }
+
                         let lower_rim_glow =
-                            gauss(rn - 0.76, 0.034) * sa.max(0.0).powf(2.1) * glow * 0.28;
+                            gauss(rn - 0.76, 0.034) * sa.max(0.0).fpow(2.1) * glow * 0.28;
                         mix_rgb(&mut i_rgb, iris.fleck, clamp(lower_rim_glow, 0.0, 0.48));
 
-                        let spark = ((i_theta * 23.0 + tr * 17.0).sin()
-                            * (i_theta * 37.0 - tr * 13.0).sin())
-                        .max(0.0)
-                        .powi(8);
-                        fleck_a = spark
+                        let sp = ((i_theta * 23.0 + tr * 17.0).fsin()
+                            * (i_theta * 37.0 - tr * 13.0).fsin())
+                        .max(0.0);
+                        fleck_a = sp.powi(8)
                             * sstep(0.10, 0.75, vn)
                             * (1.0 - sstep(0.72, 0.92, rn))
-                            * fc.detail;
+                            * detail;
                         if fleck_a > 0.05 {
                             mix_rgb(
                                 &mut i_rgb,
@@ -2469,13 +2218,13 @@ impl EyeRenderer {
 
                         if prof.iris_pulse_amp > 0.01 {
                             let pulse =
-                                (pose.pulse_phase - tr * 12.0).sin() * prof.iris_pulse_amp * 0.30;
+                                (pose.pulse_phase - tr * 12.0).fsin() * prof.iris_pulse_amp * 0.30;
                             if pulse > 0.0 {
                                 mix_rgb(&mut i_rgb, iris.fleck, pulse);
                             }
                         }
 
-                        lim = sstep(0.79, 0.985, rn + 0.01 * (i_theta * 18.0).sin());
+                        lim = sstep(0.79, 0.985, rn + 0.01 * (i_theta * 18.0).fsin());
                         mix_rgb(
                             &mut i_rgb,
                             iris.limbus,
@@ -2488,130 +2237,114 @@ impl EyeRenderer {
 
                         let upper_velvet = 1.0 - 0.38 * sstep(0.08, -0.78, vn);
                         let bowl = (0.94 + 0.14 * v_grad) * upper_velvet;
-                        scale_rgb(
-                            &mut i_rgb,
-                            clamp(bowl * lid_sh + caustic_arc * 0.14 * glow, 0.20, 1.12),
-                        );
+                        let sh = clamp(bowl * lid_sh + caustic_arc * 0.14 * glow, 0.20, 1.12);
+                        i_rgb = [i_rgb[0] * sh, i_rgb[1] * sh, i_rgb[2] * sh];
                     }
 
-                    let mut final_rgb = [
+                    let mut c_rgb = [
                         lerp(p_rgb[0], i_rgb[0], iris_mix),
                         lerp(p_rgb[1], i_rgb[1], iris_mix),
                         lerp(p_rgb[2], i_rgb[2], iris_mix),
                     ];
-                    if iris_mix < 0.35 {
-                        out.reg = CellRegion::Pupil;
-                        out.bg_factor = 0.12;
-                    } else if iris_mix < 0.85 {
-                        out.reg = CellRegion::PupilRim;
-                        out.edge_mag = out.edge_mag.max(0.75);
-                        out.norm_x = -ca;
-                        out.norm_y = -sa;
-                        out.bg_factor = 0.22;
-                    } else if lim > 0.52 {
+                    let rad_a = ia * twist.fcos() - ib * twist.fsin();
+                    let rad_b = ia * twist.fsin() + ib * twist.fcos();
+                    out.dir_x = r_ax[0] * rad_a + d_ax[0] * rad_b;
+                    out.dir_y = r_ax[1] * rad_a + d_ax[1] * rad_b;
+                    out.contrast = fibre.abs() * 0.70;
+                    out.fg_boost = 1.24;
+
+                    let lim_edge = 1.0 - sstep(0.965, 1.045, rn);
+                    if lim_edge < 0.35 {
                         out.reg = CellRegion::Limbus;
-                        if (0.93..1.01).contains(&rn) {
-                            out.edge_mag = out.edge_mag.max(lim);
-                        }
+                        out.bg_factor = 0.24;
+                    } else if iris_mix < 0.35 {
+                        out.reg = CellRegion::Pupil;
+                        out.bg_factor = 0.0;
+                        out.fg_boost = 1.10;
+                    } else if lim > 0.58 {
+                        out.reg = CellRegion::Limbus;
+                        out.edge_mag = out.edge_mag.max(lim);
                         out.norm_x = ca;
                         out.norm_y = sa;
-                        out.bg_factor = 0.22;
-                    } else if fleck_a > 0.48 {
+                        out.bg_factor = 0.20;
+                    } else if fleck_a > 0.46 {
                         out.reg = CellRegion::Fleck;
                         out.bg_factor = 0.28;
-                    } else if col_bump > 0.62 {
+                    } else if col_bump > 0.64 {
                         out.reg = CellRegion::Collarette;
                         out.bg_factor = 0.32;
                     } else {
                         out.reg = CellRegion::Iris;
                         out.bg_factor = 0.34;
                     }
-                    out.dir_x = fc.r_ax[0] * ia + fc.d_ax[0] * ib;
-                    out.dir_y = fc.r_ax[1] * ia + fc.d_ax[1] * ib;
-                    out.contrast = fibre.abs() * 0.7;
-                    out.fg_boost = 1.24;
-                    out.lum = luma(final_rgb);
 
-                    if ps.heart_w > 0.005 {
-                        Self::shade_heart_overlay(
-                            &mut final_rgb,
-                            un,
-                            vn,
-                            pf,
-                            ps.heart_w,
-                            ps.heart_sd,
-                            ps.heart_pulse,
-                            lid_sh,
-                            config,
-                            &mut out.reg,
-                            &mut out.edge_mag,
-                            &mut out.lum,
-                            &mut out.bg_factor,
-                            &mut out.fg_boost,
-                        );
-                    }
+                    // Strongly in Love glowing heart pupil
+                    Self::blend_heart_pupil(
+                        &mut c_rgb,
+                        pf,
+                        pe.heart_blend,
+                        vn,
+                        iris_mix,
+                        config,
+                        lid_sh,
+                        &mut out.reg,
+                        &mut out.fg_boost,
+                    );
 
-                    let edge = if rn > 0.985 {
-                        1.0 - sstep(0.985, 1.045, rn)
-                    } else {
-                        1.0
-                    };
                     out.rgb = [
-                        lerp(s_rgb[0], final_rgb[0], edge),
-                        lerp(s_rgb[1], final_rgb[1], edge),
-                        lerp(s_rgb[2], final_rgb[2], edge),
+                        lerp(s_rgb[0], c_rgb[0], lim_edge),
+                        lerp(s_rgb[1], c_rgb[1], lim_edge),
+                        lerp(s_rgb[2], c_rgb[2], lim_edge),
                     ];
+                    if (pf - 1.0).abs() < 0.09 || (rn - 1.0).abs() < 0.07 {
+                        out.needs_aa = true;
+                    }
                 }
 
-                // Multi-layered corneal dome catchlights (verbatim `3d-best-eye/`)
-                if fc.refl > 0.04 {
-                    let ccx = fc.f[0] * CORNEA_D_FEM;
-                    let ccy = IRIS_OFFSET_Y_FEM + fc.f[1] * CORNEA_D_FEM;
-                    let rc = fc.iris_r * 1.08;
+                // Multi-layered corneal dome catchlights (`3d-best-eye/`)
+                if refl > 0.04 {
+                    let ccx = f[0] * fc.cornea_d;
+                    let ccy = fc.iris_y_off + f[1] * fc.cornea_d;
+                    let rc = fc.cornea_r;
                     let cdx = x - ccx;
                     let cdy = y - ccy;
                     let cd = h2(cdx, cdy);
                     if cd < rc * 1.12 {
-                        let cun = cdx / rc;
-                        let cvn = cdy / rc;
+                        let un = cdx / rc;
+                        let vn = cdy / rc;
                         let dome_mask = 1.0 - sstep(0.84, 1.06, cd / rc);
-                        let moist = (0.86 + pose.moisture * 0.24) * fc.refl * dome_mask;
-                        let spark = prof.sparkle;
+                        let moist = (0.86 + pose.moisture * 0.24) * refl * dome_mask;
 
-                        let dil_shift = clamp((pose.pupil - 0.58) * 0.16, 0.0, 0.06);
-                        let k1x = cun + 0.32 + dil_shift;
-                        let k1y = cvn + 0.24 + dil_shift * 0.5;
-                        let rot = -0.48f32;
-                        let (sr, cr) = rot.sin_cos();
+                        let k1x = un + 0.32;
+                        let k1y = vn + 0.24;
+                        let (sr, cr) = (-0.48f32).fsin_cos();
                         let rx1 = k1x * cr - k1y * sr;
                         let ry1 = k1x * sr + k1y * cr;
                         let k1d = h2(rx1 / 0.14, ry1 / 0.088);
                         let primary = (1.0 - sstep(0.58, 1.04, k1d)) * 1.24;
                         let primary_halo = gauss(k1d, 1.42) * 0.22;
 
-                        let k3d = h2((cun + 0.13) / 0.046, (cvn + 0.39) / 0.04);
-                        let companion = (1.0 - sstep(0.42, 1.02, k3d)) * (0.96 + spark * 0.24);
+                        let k3d = h2((un + 0.13) / 0.046, (vn + 0.39) / 0.04);
+                        let companion = (1.0 - sstep(0.42, 1.02, k3d)) * 0.96;
 
-                        let k2d = h2((cun - 0.33) / 0.064, (cvn - 0.23) / 0.052);
-                        let secondary = (1.0 - sstep(0.42, 1.02, k2d)) * (1.12 + spark * 0.25);
+                        let k2d = h2((un - 0.33) / 0.064, (vn - 0.23) / 0.052);
+                        let secondary = (1.0 - sstep(0.42, 1.02, k2d)) * 1.12;
 
-                        let k4d = h2((cun + 0.56) / 0.042, (cvn - 0.06) / 0.036);
-                        let micro = (1.0 - sstep(0.40, 1.0, k4d)) * (0.52 + spark * 0.45);
+                        let k4d = h2((un + 0.56) / 0.042, (vn - 0.06) / 0.036);
+                        let micro = (1.0 - sstep(0.40, 1.0, k4d)) * 0.52;
 
-                        // Extra romantic sparkle in Love / StronglyInLove
-                        let extra_star = if spark > 0.25 {
-                            let s1 = 1.0
-                                - sstep(0.35, 1.0, h2((cun - 0.48) / 0.045, (cvn + 0.22) / 0.045));
-                            let s2 = 1.0
-                                - sstep(0.35, 1.0, h2((cun + 0.34) / 0.048, (cvn - 0.44) / 0.048));
-                            (s1 * 0.72 + s2 * 0.58) * spark
+                        let r_ang = vn.fatan2(un);
+                        let rim_arc =
+                            gauss(cd / rc - 0.74, 0.038) * gauss(r_ang - 0.88, 0.38) * 0.34;
+                        // Extra delicate romantic twinkle in Love / StronglyInLove
+                        let love_spark = if prof.sparkle > 0.2 {
+                            (1.0 - sstep(0.35, 1.0, h2((un + 0.28) / 0.046, (vn - 0.36) / 0.042)))
+                                * prof.sparkle
+                                * 0.72
                         } else {
                             0.0
                         };
 
-                        let r_ang = cvn.atan2(cun);
-                        let rim_arc =
-                            gauss(cd / rc - 0.74, 0.038) * gauss(r_ang - 0.88, 0.38) * 0.34;
                         let hi_tint = if secondary > 0.35 || rim_arc > 0.16 {
                             C_COOL_WHITE
                         } else {
@@ -2623,13 +2356,12 @@ impl EyeRenderer {
                             + secondary
                             + micro
                             + rim_arc
-                            + extra_star)
+                            + love_spark)
                             * moist;
                         if hi > 0.03 {
                             mix_rgb(&mut out.rgb, hi_tint, clamp(hi, 0.0, 0.98));
                             if hi > 0.34 {
                                 out.reg = CellRegion::Catchlight;
-                                out.lum = clamp(0.42 + hi * 0.65, 0.0, 1.0);
                                 out.bg_factor = 0.16;
                                 out.fg_boost = 1.24;
                             }
@@ -2637,65 +2369,60 @@ impl EyeRenderer {
                     }
                 }
 
-                // Soft translucent lower tear meniscus
+                // Soft translucent wet lower tear meniscus
                 let pool = pose.tear_pool;
                 let pool_focus = gauss(ap.t - 0.33, 0.24);
                 let edge_fade = sstep(0.08, 0.24, ap.t) * (1.0 - sstep(0.76, 0.95, ap.t));
                 let men_thick = 0.026 + pool * (0.032 + 0.052 * pool_focus);
-                if !matches!(out.reg, CellRegion::Catchlight)
-                    && d_low < men_thick
-                    && edge_fade > 0.02
-                {
+                if out.reg != CellRegion::Catchlight && d_low < men_thick && edge_fade > 0.02 {
                     let body_film = (1.0 - sstep(0.0, men_thick, d_low))
                         * edge_fade
                         * pool
                         * (0.16 + 0.24 * pool_focus);
                     if body_film > 0.01 {
-                        mix_rgb(&mut out.rgb, [210.0, 232.0, 250.0], body_film * 0.62);
+                        mix_rgb(&mut out.rgb, [210.0, 232.0, 250.0], body_film * 0.60);
                     }
                     let crest_y = men_thick * if pool > 0.2 { 0.55 } else { 0.38 };
                     let crest = gauss(d_low - crest_y, 0.011 + pool * 0.008)
                         * edge_fade
                         * (0.25 + 0.75 * pool_focus)
                         * (pose.moisture * 0.26 + pool * 0.44)
-                        * fc.refl;
+                        * refl;
                     if crest > 0.08 {
                         mix_rgb(&mut out.rgb, C_COOL_WHITE, clamp(crest * 0.65, 0.0, 0.52));
                     }
                     if pool > 0.22 {
-                        let shimmer = 0.72 + 0.28 * (pose.time * 4.2 + x * 14.0).sin();
-                        let spk =
-                            (gauss(h2((ap.t - 0.32) / 0.055, (d_low - crest_y) / 0.018), 1.0)
-                                * 0.78
-                                + gauss(
-                                    h2((ap.t - 0.44) / 0.042, (d_low - crest_y * 0.85) / 0.014),
-                                    1.0,
-                                ) * 0.62
-                                + gauss(
-                                    h2((ap.t - 0.22) / 0.036, (d_low - crest_y * 0.90) / 0.013),
-                                    1.0,
-                                ) * 0.56)
-                                * pool
-                                * shimmer
-                                * fc.refl;
+                        let spk1 =
+                            gauss(h2((ap.t - 0.32) / 0.055, (d_low - crest_y) / 0.018), 1.0) * 0.78;
+                        let spk2 = gauss(
+                            h2((ap.t - 0.44) / 0.042, (d_low - crest_y * 0.85) / 0.014),
+                            1.0,
+                        ) * 0.62;
+                        let spk3 = gauss(
+                            h2((ap.t - 0.22) / 0.036, (d_low - crest_y * 0.90) / 0.013),
+                            1.0,
+                        ) * 0.56;
+                        let shimmer = 0.78 + 0.22 * (pose.time * 2.2 + ap.t * 9.0).fsin();
+                        let spk = (spk1 + spk2 + spk3) * pool * shimmer * refl;
                         if spk > 0.14 {
                             mix_rgb(&mut out.rgb, C_WHITE, clamp(spk * 0.82, 0.0, 0.86));
                             out.reg = CellRegion::Meniscus;
-                            out.lum = clamp(0.45 + spk * 0.55, 0.3, 0.95);
+                            out.bg_factor = 0.20;
                         }
                     }
                 }
 
                 // Pale lower waterline strip
                 if d_low < 0.022 && ap.t > 0.12 && ap.t < 0.92 {
-                    let wl_a = (1.0 - sstep(0.0, 0.022, d_low)) * (PI * ap.t).sin() * 0.68;
+                    let wl_a = (1.0 - sstep(0.0, 0.022, d_low)) * (PI * ap.t).fsin() * 0.68;
                     mix_rgb(&mut out.rgb, skin.waterline, wl_a);
-                    if wl_a > 0.38 && matches!(out.reg, CellRegion::Sclera) {
+                    if wl_a > 0.38 && out.reg == CellRegion::Sclera {
                         out.reg = CellRegion::Waterline;
                     }
                 }
 
                 if d_edge < 0.026 {
+                    out.needs_aa = true;
                     out.edge_mag = out.edge_mag.max(1.0 - d_edge / 0.026);
                     let slope = if d_up < d_low {
                         ap.upper_slope
@@ -2703,12 +2430,12 @@ impl EyeRenderer {
                         ap.lower_slope
                     };
                     let nl = h2(slope, 1.0);
-                    out.norm_x = if d_up < d_low { slope } else { -slope } / nl;
-                    out.norm_y = if d_up < d_low { -1.0 } else { 1.0 } / nl;
+                    out.norm_x = (if d_up < d_low { slope } else { -slope }) / nl;
+                    out.norm_y = (if d_up < d_low { -1.0 } else { 1.0 }) / nl;
                 }
-                out.lum = luma(out.rgb);
+                out.lum = luminance(out.rgb[0], out.rgb[1], out.rgb[2]);
             } else {
-                // Feminine smooth sculpted periorbital skin & lids (verbatim `3d-best-eye/`)
+                // Smooth sculpted periorbital skin & lids (`3d-best-eye/`)
                 let d_up = ap.upper - y;
                 let d_low = y - ap.lower;
                 let is_upper_zone = if ap.in_range {
@@ -2717,7 +2444,7 @@ impl EyeRenderer {
                     y <= ap.midline
                 };
 
-                let mut sh = 0.62 - vx * 0.10 - vy * 0.12 - v_rad * v_rad * 0.28;
+                let mut sh = 0.62 - vx * 0.10 - vy * 0.12 - v_r2 * 0.28;
                 sh -= 0.12 * gauss(h2(vx * 1.05, (vy + 0.02) * 1.25), 0.68);
                 let mut crease_amt = 0.0f32;
                 let mut blush_amt = 0.0f32;
@@ -2734,13 +2461,10 @@ impl EyeRenderer {
                             1.0,
                         );
                         let bulge = gauss(
-                            h2(
-                                (x - fc.f[0] * 0.42) / 0.52,
-                                (p - 0.56 - fc.f[1] * 0.24) / 0.56,
-                            ),
+                            h2((x - f[0] * 0.42) / 0.52, (p - 0.56 - f[1] * 0.24) / 0.56),
                             1.0,
                         );
-                        sh += (0.20 * (PI * p).sin() + 0.14 * bulge - 0.08 * p * p) * in_fade;
+                        sh += (0.20 * (PI * p).fsin() + 0.14 * bulge - 0.08 * p * p) * in_fade;
                         blush_amt += 0.20 * (1.0 - p * 0.6) * sstep(0.18, 0.88, tc) * in_fade;
                     } else if y >= ap.lower && y <= ap.lower_crease {
                         let p = clamp(
@@ -2748,8 +2472,8 @@ impl EyeRenderer {
                             0.0,
                             1.0,
                         );
-                        sh += 0.14 * (PI * p).sin() * (PI * tc).sin() * in_fade;
-                        blush_amt += 0.18 * (PI * p).sin() * sstep(0.28, 0.92, tc) * in_fade;
+                        sh += 0.14 * (PI * p).fsin() * (PI * tc).fsin() * in_fade;
+                        blush_amt += 0.18 * (PI * p).fsin() * sstep(0.28, 0.92, tc) * in_fade;
                     }
                 }
 
@@ -2764,10 +2488,13 @@ impl EyeRenderer {
                 }
 
                 if ap.sl > 0.02 && in_fade > 0.002 {
-                    let lc = gauss(y - ap.lower_crease, 0.052) * ap.sl.powf(1.35) * in_fade * 0.13;
-                    sh -= lc;
-                    crease_amt = crease_amt.max(lc * 0.72);
-                    blush_amt += lc * 0.55;
+                    let g_lc = gauss(y - ap.lower_crease, 0.052);
+                    if g_lc > 0.0 {
+                        let lc = g_lc * ap.sl.fpow(1.35) * in_fade * 0.13;
+                        sh -= lc;
+                        crease_amt = crease_amt.max(lc * 0.72);
+                        blush_amt += lc * 0.55;
+                    }
                 }
 
                 if ap.crease_env > 0.01 {
@@ -2798,7 +2525,8 @@ impl EyeRenderer {
                 sh -= inner_sh * 0.18 + outer_sh * 0.18;
                 blush_amt += (inner_sh * 0.22 + outer_sh * 0.34) * 1.2;
                 sh += 0.14 * gauss(h2((vx + 0.10) / 0.58, (vy + 0.32) / 0.36), 1.0);
-                let grain = (fbm2(x * 5.2 + 11.4, y * 5.2 + 6.8) - 0.5) * 0.018 * fc.detail;
+
+                let grain = (vnoise(x * 6.8 + 11.4, y * 6.8 + 6.8) - 0.5) * 0.018 * detail;
                 sh = clamp(sh + grain, 0.04, 1.12);
 
                 if sh < 0.38 {
@@ -2815,23 +2543,25 @@ impl EyeRenderer {
                         clamp((sh - 0.78) / 0.35, 0.0, 1.0),
                     );
                 }
-
-                let love_blush = if is_love {
-                    (0.14 + prof.heart_weight * 0.16)
-                        * (outer_sh + gauss(h2((x - 0.05) / 1.1, (y - 0.45) / 0.32), 1.0) * 0.5)
-                } else {
-                    0.0
-                };
                 mix_rgb(
                     &mut out.rgb,
                     skin.blush,
-                    clamp(blush_amt + love_blush, 0.0, 0.56),
+                    clamp(
+                        blush_amt + if is_love { 0.14 * outer_sh } else { 0.0 },
+                        0.0,
+                        0.52,
+                    ),
                 );
                 mix_rgb(
                     &mut out.rgb,
                     skin.crease,
                     clamp(crease_amt * 0.68, 0.0, 0.85),
                 );
+                if skin.ultra_dark && in_fade > 0.05 {
+                    let rim_hi = gauss(y - (ap.upper - 0.075), 0.045) * in_fade * 0.40
+                        + gauss(y - (ap.upper_crease - 0.025), 0.03) * in_fade * 0.30;
+                    mix_rgb(&mut out.rgb, skin.highlight, clamp(rim_hi, 0.0, 0.58));
+                }
                 if prof.flush_amp > 0.02 && !is_love {
                     mix_rgb(
                         &mut out.rgb,
@@ -2839,9 +2569,8 @@ impl EyeRenderer {
                         prof.flush_amp * (0.08 + inner_sh * 0.12),
                     );
                 }
-
                 out.reg = if crease_amt > 0.42 {
-                    CellRegion::Sulcus
+                    CellRegion::SkinCrease
                 } else {
                     CellRegion::Skin
                 };
@@ -2854,33 +2583,41 @@ impl EyeRenderer {
                 out.bg_factor = 0.24 * frame_alpha;
                 out.fg_boost = 1.06;
 
-                // Soft arched feminine brow
+                // Soft organic sculpted feminine eyebrow
                 if params.brow_visible && params.brow_strength > 0.02 && ap.brow_env > 0.01 {
                     let d_br = y - ap.brow_y;
                     let bt = clamp(ap.t, 0.0, 1.18);
-                    let head_t = 0.68 + 0.32 * sstep(-0.08, 0.24, ap.t);
-                    let tail_t = 1.0 - 0.68 * sstep(0.56, 1.12, bt);
-                    let b_thick = 0.038 * params.brow_thickness * head_t * tail_t;
+                    let head_taper = 0.68 + 0.32 * sstep(-0.08, 0.24, ap.t);
+                    let tail_taper = 1.0 - 0.68 * sstep(0.56, 1.12, bt);
+                    let b_thick = 0.038 * head_taper * tail_taper * (params.brow_thickness / 0.78);
                     let abs_b = if d_br > 0.0 {
                         d_br / (b_thick * 0.85).max(0.008)
                     } else {
                         -d_br / (b_thick * 1.28).max(0.008)
                     };
-                    let slope_k = lerp(2.6, 5.4, sstep(0.0, 0.55, bt));
-                    let hair_n = fbm2(x * 16.5 + y * slope_k * 4.2 + 3.1, y * 14.0 - x * 2.4 + 7.7);
-                    let b_core = 1.0 - sstep(0.32, 1.28 + (hair_n - 0.5) * 0.35, abs_b);
-                    let b_shape = b_core * ap.brow_env * params.brow_strength;
+                    let (hair_noise, b_shape) = if abs_b < 1.46 {
+                        let slope_k = lerp(2.6, 5.4, sstep(0.0, 0.55, bt));
+                        let hn =
+                            fbm2(x * 16.5 + y * slope_k * 4.2 + 3.1, y * 14.0 - x * 2.4 + 7.7);
+                        let b_core = 1.0 - sstep(0.32, 1.28 + (hn - 0.5) * 0.35, abs_b);
+                        (hn, b_core * ap.brow_env * params.brow_strength)
+                    } else {
+                        (0.0, 0.0)
+                    };
                     if b_shape > 0.012 {
                         let med_soft = 0.58 + 0.42 * sstep(-0.04, 0.34, ap.t);
-                        let ba =
-                            clamp(b_shape * med_soft * (0.8 + 0.28 * hair_n) * 0.42, 0.0, 0.82);
+                        let b_a = clamp(
+                            b_shape * med_soft * (0.8 + 0.28 * hair_noise) * 0.42,
+                            0.0,
+                            0.82,
+                        );
                         let b_col = [
                             lerp(skin.crease[0], skin.lash[0], 0.42),
                             lerp(skin.crease[1], skin.lash[1], 0.40),
                             lerp(skin.crease[2], skin.lash[2], 0.38),
                         ];
-                        mix_rgb(&mut out.rgb, b_col, ba);
-                        if ba > 0.32 {
+                        mix_rgb(&mut out.rgb, b_col, b_a);
+                        if b_a > 0.32 {
                             out.reg = CellRegion::Brow;
                             out.dir_x = 0.94;
                             out.dir_y = lerp(-0.32, 0.14, sstep(0.0, 0.6, bt));
@@ -2888,14 +2625,14 @@ impl EyeRenderer {
                     }
                 }
 
-                // Crisp pale lower waterline hugging lid edge
+                // Crisp pale lower waterline below aperture
                 if ap.in_range
                     && (0.0..0.024).contains(&d_low)
                     && ap.t > 0.08
                     && ap.t < 0.94
                     && pose.lid > 0.2
                 {
-                    let wl = (1.0 - sstep(0.0, 0.024, d_low)) * (PI * ap.t).sin() * 0.72 * pose.lid;
+                    let wl = (1.0 - sstep(0.0, 0.024, d_low)) * (PI * ap.t).fsin() * 0.72 * pose.lid;
                     mix_rgb(&mut out.rgb, skin.waterline, wl);
                 }
 
@@ -2909,43 +2646,50 @@ impl EyeRenderer {
                         * pose.lid;
                     mix_rgb(&mut out.rgb, skin.lash, clamp(l_line, 0.0, 0.78));
                     if l_line > 0.36 {
-                        out.reg = CellRegion::Lash;
+                        out.reg = CellRegion::LashLine;
                         out.dir_x = 1.0;
                         out.dir_y = ap.lower_slope;
                     }
                 }
 
-                // Closed lid seam
+                // Closed eyelid seam
                 if ap.in_range && pose.lid <= 0.15 && d_up.abs() < 0.036 {
                     let seam = gauss(d_up, 0.016)
                         * (1.0 - pose.lid / 0.15)
-                        * (PI * ap.t).sin().max(0.0).powf(0.38);
+                        * (PI * ap.t).fsin().max(0.0).fpow(0.38);
                     mix_rgb(&mut out.rgb, skin.lash, clamp(seam * 0.92, 0.0, 0.96));
-                    if seam > 0.4 {
-                        out.reg = CellRegion::Lash;
+                    if seam > 0.40 {
+                        out.reg = CellRegion::LashLine;
                         out.dir_x = 1.0;
                         out.dir_y = ap.upper_slope;
                     }
                 }
 
-                out.rgb[0] = lerp(fc.void_bg[0], out.rgb[0], frame_alpha);
-                out.rgb[1] = lerp(fc.void_bg[1], out.rgb[1], frame_alpha);
-                out.rgb[2] = lerp(fc.void_bg[2], out.rgb[2], frame_alpha);
-                out.lum = luma(out.rgb);
+                out.rgb = [
+                    lerp(fc.void_bg[0], out.rgb[0], frame_alpha),
+                    lerp(fc.void_bg[1], out.rgb[1], frame_alpha),
+                    lerp(fc.void_bg[2], out.rgb[2], frame_alpha),
+                ];
+                out.lum = luminance(out.rgb[0], out.rgb[1], out.rgb[2]);
             }
 
-            // Bold analytic upper lash tightline & upturned outer wing (verbatim `3d-best-eye/`)
-            let ew = clamp(params.eyeliner_weight, 0.15, 1.6);
-            if ew > 0.16 && ap.t > 0.005 && ap.t < 1.11 {
+            // Bold calligraphic analytic upper lash line & upturned outer wing
+            let ew = clamp(params.eyeliner_weight, 0.0, 1.6);
+            let wing_max = 1.11;
+            if ew > 0.16 && ap.t > 0.005 && ap.t < wing_max && (y - ap.upper).abs() < 0.22 {
                 let (line_y, line_slope, thick) = if ap.in_range {
                     let med_in = sstep(0.0, 0.20, ap.t);
                     let peak_arch = 0.52
                         + 0.68 * sstep(0.18, 0.80, ap.t) * (1.0 - 0.08 * sstep(0.92, 1.0, ap.t));
                     (ap.upper, ap.upper_slope, 0.05 * ew * med_in * peak_arch)
                 } else {
-                    let wu = (ap.t - 1.0) / 0.11;
-                    let flick = -0.068 * wu * wu.powf(0.22);
-                    (ap.upper + flick, -0.34, 0.052 * ew * (1.0 - wu).powf(1.42))
+                    let wu = (ap.t - 1.0) / (wing_max - 1.0);
+                    let flick = -0.068 * wu * wu.max(0.0).fpow(0.22);
+                    (
+                        ap.upper + flick,
+                        -0.34,
+                        0.052 * ew * (1.0 - wu).max(0.0).fpow(1.42),
+                    )
                 };
                 let d_line = (y - (line_y - thick * 0.26)).abs();
                 let corr_thick = thick * (1.0 + line_slope * line_slope * 0.35).sqrt();
@@ -2964,27 +2708,32 @@ impl EyeRenderer {
                         out.rgb[2] += 24.0 * frame_alpha;
                     }
                     if a > 0.42 {
-                        out.reg = CellRegion::Lash;
+                        out.reg = CellRegion::LashLine;
                         out.edge_mag = out.edge_mag.max(a);
                         out.dir_x = 1.0;
                         out.dir_y = line_slope;
                         out.contrast = a;
-                        out.lum = luma(out.rgb);
+                        out.lum = luminance(out.rgb[0], out.rgb[1], out.rgb[2]);
                         out.bg_factor = 0.08;
+                        out.fg_boost = 1.0;
+                        out.needs_aa = true;
                     }
                 }
             }
 
+            // Sharp crisp medial inner-corner crease hook
             if ap.t > -0.035 && ap.t < 0.04 {
                 let d_hook = h2((ap.t + 0.004) / 0.028, (y - ap.midline - 0.012) / 0.012);
-                let ha = (1.0 - sstep(0.35, 1.0, d_hook)) * 0.48 * frame_alpha;
-                mix_rgb(&mut out.rgb, skin.lash, ha);
+                let h_a = (1.0 - sstep(0.35, 1.0, d_hook)) * 0.48 * frame_alpha;
+                if h_a > 0.02 {
+                    mix_rgb(&mut out.rgb, skin.lash, h_a);
+                }
             }
         }
 
-        // Composite curved anti-aliased feathered feminine lashes
-        let lcov = self.strand_cov[si];
-        let kind = self.strand_kind[si];
+        // Composite curved anti-aliased eyelashes
+        let lcov = self.strand_cov[s_idx];
+        let kind = self.strand_kind[s_idx];
         if lcov > 0.04 && (kind == 3 || kind == 4) {
             let a = clamp(lcov, 0.0, 1.0) * clamp(frame_alpha * 1.45, 0.0, 1.0);
             let lash_col = if kind == 4 {
@@ -2999,45 +2748,49 @@ impl EyeRenderer {
             mix_rgb(&mut out.rgb, lash_col, a * 0.94);
             out.is_body = true;
             out.alpha = out.alpha.max(a);
-            if a > 0.28 && !matches!(out.reg, CellRegion::Catchlight) {
+            if a > 0.28 && out.reg != CellRegion::Catchlight {
                 out.reg = CellRegion::Lash;
-                out.dir_x = self.strand_dx[si];
-                out.dir_y = self.strand_dy[si];
+                out.dir_x = self.strand_dx[s_idx];
+                out.dir_y = self.strand_dy[s_idx];
                 out.contrast = a;
-                out.lum = luma(out.rgb);
+                out.lum = luminance(out.rgb[0], out.rgb[1], out.rgb[2]);
                 out.bg_factor = 0.08;
             }
         }
 
+        if !self.tear_anchors.is_empty() {
+            self.apply_tears(x, y, &mut out, refl, fc.is_pixel, fc.aa);
+        }
         out
     }
 
-    /// ENTITY — Floating organic muscular mantle with 128×128 iris LUT, papillae, cilia & filaments.
-    fn shade_entity(
+    // =========================================================================
+    // 3. ENTITY — Faithful port of `best-eye/` / `second-best-eye/` Organism
+    // =========================================================================
+    #[allow(clippy::too_many_arguments)]
+    fn shade_entity_sample(
         &self,
+        assets: &AnatomyAssets,
         x: f32,
         y: f32,
-        si: usize,
+        s_idx: usize,
         ap: &ApertureSlice,
         pose: &EyePose,
         config: &EyeConfig,
-        fc: &FrameCtx<'_>,
+        params: &AnatomyParams,
+        fc: &FrameCtx,
     ) -> SampleOut {
-        let mut out = SampleOut {
-            rgb: fc.void_bg,
-            reg: CellRegion::Void,
-            dir_x: 1.0,
-            fg_boost: 1.0,
-            ..Default::default()
-        };
+        let mut out = SampleOut::default();
         let prof = &pose.profile;
-        let iris = fc.iris;
-        let org = fc.org;
-        let params = fc.params;
+        let org = &fc.org;
+        let iris = &fc.iris;
+        let f = fc.f;
+        let r_ax = fc.r_ax;
+        let d_ax = fc.d_ax;
         let flush = prof.flush_color;
         let flush_amp = prof.flush_amp;
-        let tapetum = prof.tapetum_color;
-        let tapetum_amp = prof.tapetum_amp;
+        let refl = fc.reflections;
+        let detail = fc.detail;
 
         let in_eye = ap.in_range && pose.lid > 0.025 && y > ap.upper && y < ap.lower;
 
@@ -3051,20 +2804,24 @@ impl EyeRenderer {
             let nx = clamp(x / 1.18, -0.98, 0.98);
             let ny = clamp(y / 1.02, -0.98, 0.98);
             let nz = (1.0 - nx * nx * 0.68 - ny * ny * 0.58).max(0.08).sqrt();
-            let diff = (nx * LIGHT_M[0] + ny * LIGHT_M[1] + nz * LIGHT_M[2]).max(0.0);
+            let diff = (nx * fc.light[0] + ny * fc.light[1] + nz * fc.light[2]).max(0.0);
 
             let mut sh = 0.56 + 0.38 * diff;
-            sh -= 0.58 * (-d_up / 0.18).exp();
-            sh -= 0.28 * (-d_low / 0.11).exp();
+            sh -= 0.58 * (-d_up / 0.18).fexp();
+            sh -= 0.28 * (-d_low / 0.11).fexp();
             sh -= 0.36 * sstep(0.58, 1.16, x.abs());
             sh += 0.06 * gauss(y - 0.18, 0.28);
 
-            out.rgb = org.sclera;
-            scale_rgb(&mut out.rgb, clamp(sh, 0.14, 0.94));
+            let scl = clamp(sh, 0.14, 0.94);
+            out.rgb = [
+                org.sclera[0] * scl,
+                org.sclera[1] * scl,
+                org.sclera[2] * scl,
+            ];
             mix_rgb(
                 &mut out.rgb,
                 org.sclera_shadow,
-                clamp((0.85 - sh) * 0.68, 0.0, 0.72),
+                clamp((0.85 - scl) * 0.68, 0.0, 0.72),
             );
             let corner_t = sstep(0.58, 1.12, x.abs()) * (0.36 + prof.vein_flush * 0.35);
             mix_rgb(&mut out.rgb, org.sulcus, clamp(corner_t * 0.60, 0.0, 0.65));
@@ -3073,32 +2830,19 @@ impl EyeRenderer {
                 org.vein,
                 clamp(corner_t * 0.35 + prof.vein_flush * 0.18, 0.0, 0.52),
             );
-            if prof.sclera_flush > 0.005 {
+            if !fc.is_love_clean && prof.sclera_flush > 0.005 {
                 mix_rgb(
                     &mut out.rgb,
                     flush,
-                    prof.sclera_flush * (0.20 + corner_t * 0.30),
+                    prof.sclera_flush * (0.2 + corner_t * 0.3),
                 );
             }
             out.reg = CellRegion::Sclera;
             out.bg_factor = 0.24;
             out.fg_boost = 1.08;
-            out.lum = luma(out.rgb);
 
-            if d_edge < fc.edge_band * 0.9 {
-                out.edge_mag = 1.0 - d_edge / (fc.edge_band * 0.9);
-                let slope = if d_up < d_low {
-                    ap.upper_slope
-                } else {
-                    ap.lower_slope
-                };
-                let nl = h2(slope, 1.0);
-                out.norm_x = if d_up < d_low { slope } else { -slope } / nl;
-                out.norm_y = if d_up < d_low { -1.0 } else { 1.0 } / nl;
-            }
-
-            let vcov = self.vein_cov[si];
-            if vcov > 0.18 && prof.vein_flush > 0.04 {
+            let vcov = self.vein_cov[s_idx];
+            if vcov > 0.18 && !fc.is_love_clean {
                 let va = clamp((vcov - 0.12) * (0.28 + prof.vein_flush * 0.72), 0.0, 0.92);
                 mix_rgb(&mut out.rgb, org.vein, va * 0.58);
                 if prof.sclera_flush > 0.05 {
@@ -3106,35 +2850,35 @@ impl EyeRenderer {
                 }
                 if va > 0.30 {
                     out.reg = CellRegion::Vein;
-                    out.dir_x = self.vein_dx[si];
-                    out.dir_y = self.vein_dy[si];
+                    out.dir_x = self.vein_dx[s_idx];
+                    out.dir_y = self.vein_dy[s_idx];
                     out.contrast = va;
-                    out.lum = clamp(out.lum * 0.72 + 0.14, 0.18, 0.78);
                     out.fg_boost = 1.12;
                 }
             }
 
-            // 3D Recessed Entity Iris
-            let fz = fc.f[2].max(0.24);
-            let z = (IRIS_D_ENTITY - fc.f[0] * x - fc.f[1] * y) / fz;
-            let px = x - fc.f[0] * IRIS_D_ENTITY;
-            let py = y - fc.f[1] * IRIS_D_ENTITY;
-            let pz = z - fc.f[2] * IRIS_D_ENTITY;
-            let ia = px * fc.r_ax[0] + py * fc.r_ax[1] + pz * fc.r_ax[2];
-            let ib = (px * fc.d_ax[0] + py * fc.d_ax[1] + pz * fc.d_ax[2]) / fc.iris_oval;
+            // 3D recessed biological iris + morphing pupil
+            let fz = f[2].max(0.24);
+            let z = (IRIS_D - f[0] * x - f[1] * y) / fz;
+            let px = x - f[0] * IRIS_D;
+            let py = y - f[1] * IRIS_D;
+            let pz = z - f[2] * IRIS_D;
+            let ia = px * r_ax[0] + py * r_ax[1] + pz * r_ax[2];
+            let ib = (px * d_ax[0] + py * d_ax[1] + pz * d_ax[2]) / fc.iris_oval;
             let rr = h2(ia, ib);
             let rn = rr / fc.iris_r;
 
             if (0.98..1.16).contains(&rn) {
-                scale_rgb(&mut out.rgb, 1.0 - 0.34 * gauss(rn - 1.03, 0.055));
+                let s = 1.0 - 0.34 * gauss(rn - 1.03, 0.055);
+                out.rgb = [out.rgb[0] * s, out.rgb[1] * s, out.rgb[2] * s];
             }
 
             if rn < 1.045 {
                 let s_rgb = out.rgb;
-                let i_theta = ib.atan2(ia);
+                let i_theta = ib.fatan2(ia);
                 let un = ia / fc.iris_r;
                 let vn = ib / fc.iris_r;
-                let ps = evaluate_pupil(
+                let pe = pupil_field_ex(
                     un,
                     vn,
                     i_theta,
@@ -3143,219 +2887,218 @@ impl EyeRenderer {
                     pose.time,
                     AnatomyId::Entity,
                     params.pupil_shape,
-                    config,
+                    config.rage_slit_strength,
+                    config.feline_lenticular,
+                    &config.heart,
                 );
-                let pf = ps.pf;
+                let pf = pe.pf;
                 let lid_sh = clamp(
-                    1.0 - 0.56 * (-d_up / 0.18).exp() - 0.16 * (-d_low / 0.08).exp(),
+                    1.0 - 0.56 * (-d_up / 0.18).fexp() - 0.16 * (-d_low / 0.08).fexp(),
                     0.22,
                     1.0,
                 );
-
-                if pf < 1.0 {
-                    out.rgb = C_PUPIL;
-                    let tdx = un - (0.06 - pose.yaw * 0.25);
-                    let tdy = vn - (0.14 - pose.pitch * 0.25);
-                    let tap = gauss(h2(tdx, tdy), 0.36) * tapetum_amp * lid_sh;
-                    let tap_rim = gauss(pf - 0.82, 0.16) * tapetum_amp * 0.42 * lid_sh;
-                    mix_rgb(
-                        &mut out.rgb,
-                        tapetum,
-                        clamp((tap + tap_rim) * 0.62, 0.0, 0.72),
-                    );
-                    if pf > 0.86 {
-                        let rk = (pf - 0.86) / 0.14;
-                        mix_rgb(&mut out.rgb, C_RUFF, rk * 0.55);
-                        mix_rgb(&mut out.rgb, iris.centre, rk * 0.22 * lid_sh);
-                        out.reg = CellRegion::PupilRim;
-                        out.edge_mag = out.edge_mag.max(rk * 0.78);
-                        out.norm_x = -i_theta.cos();
-                        out.norm_y = -i_theta.sin();
-                        out.lum = clamp(0.14 + rk * 0.34 * lid_sh, 0.08, 0.56);
-                    } else {
-                        out.reg = CellRegion::Pupil;
-                        out.lum = clamp((tap + tap_rim) * 0.58, 0.0, 0.45);
-                    }
-                    out.bg_factor = 0.0;
-                    out.fg_boost = 1.15;
+                let pupil_aa = if fc.is_pixel {
+                    clamp(fc.aa * 4.0, 0.015, 0.09)
                 } else {
-                    let d_in = pf - 1.0;
+                    0.01
+                };
+                let iris_mix = sstep(1.0 - pupil_aa, 1.0 + pupil_aa, pf);
+
+                // Tapetum pupil
+                let mut p_rgb = C_PUPIL;
+                let tdx = un - (0.06 - pose.yaw * 0.25);
+                let tdy = vn - (0.14 - pose.pitch * 0.25);
+                let tap = gauss(h2(tdx, tdy), 0.36) * prof.tapetum_amp * lid_sh;
+                let tap_rim = gauss(pf - 0.82, 0.16) * prof.tapetum_amp * 0.42 * lid_sh;
+                mix_rgb(
+                    &mut p_rgb,
+                    prof.tapetum_color,
+                    clamp((tap + tap_rim) * 0.62, 0.0, 0.72),
+                );
+                if pf > 0.86 {
+                    let rk = clamp((pf - 0.86) / 0.14, 0.0, 1.0);
+                    mix_rgb(&mut p_rgb, C_RUFF, rk * 0.55);
+                    mix_rgb(&mut p_rgb, iris.centre, rk * 0.22 * lid_sh);
+                }
+
+                let mut i_rgb = p_rgb;
+                let mut fibre = 0.0f32;
+                let mut pulse = 0.0f32;
+                let mut col_bump = 0.0f32;
+                let mut lim = 0.0f32;
+                let mut crypt_a = 0.0f32;
+                let mut fleck_a = 0.0f32;
+                let (ca, sa) = if rr > 1e-5 {
+                    (ia / rr, ib / rr)
+                } else {
+                    (1.0, 0.0)
+                };
+                let mut twist = prof.iris_twist;
+
+                if iris_mix > 0.002 {
+                    let d_in = (pf - 1.0).max(0.0);
                     let d_out = (1.0 - rn).max(0.001);
                     let tr = clamp(d_in / (d_in + d_out * 0.85), 0.0, 1.0);
-                    let (ca, sa) = if rr > 1e-5 {
-                        (ia / rr, ib / rr)
-                    } else {
-                        (1.0, 0.0)
-                    };
                     let rt = lerp(0.28, 1.0, tr);
-                    let (crypt_a, fleck_a) = self.tables.sample_iris_lut(ca * rt, sa * rt);
-
-                    let twist = prof.iris_twist * (1.0 - tr * 0.65);
-                    let wob = 0.055 * (i_theta * 5.0 + tr * 5.2 + twist * 2.0).sin()
-                        + 0.032 * (i_theta * 11.0 - tr * 7.8).sin()
-                        + 0.016 * (i_theta * 21.0 + tr * 11.0).sin();
+                    let (ca_l, fa_l) = assets.sample_iris_lut(ca * rt, sa * rt);
+                    crypt_a = ca_l;
+                    fleck_a = fa_l;
+                    twist = prof.iris_twist * (1.0 - tr * 0.65);
+                    let wob = 0.055 * (i_theta * 5.0 + tr * 5.2 + twist * 2.0).fsin()
+                        + 0.032 * (i_theta * 11.0 - tr * 7.8).fsin()
+                        + 0.016 * (i_theta * 21.0 + tr * 11.0).fsin();
                     let th = i_theta + twist + wob * (1.0 - tr * 0.4);
 
-                    out.rgb = iris.centre;
-                    mix_rgb(&mut out.rgb, iris.base, sstep(0.08, 0.56, tr));
-                    mix_rgb(&mut out.rgb, iris.deep, sstep(0.68, 1.0, tr) * 0.58);
+                    i_rgb = iris.centre;
+                    mix_rgb(&mut i_rgb, iris.base, sstep(0.08, 0.56, tr));
+                    mix_rgb(&mut i_rgb, iris.deep, sstep(0.68, 1.0, tr) * 0.58);
 
-                    let f1 = (th * 64.0 + 3.2 * (i_theta * 9.0 + tr * 8.5).sin()).sin();
-                    let f2 = (th * 30.0 - 2.6 * (i_theta * 7.0 - tr * 6.4).sin()
-                        + 1.4 * (tr * 22.0).sin())
-                    .sin();
-                    let f3 = (th * 13.0 + 2.9 * (i_theta * 5.0 + 1.2).sin() - tr * 5.2).sin();
-                    let fibre = (f1 * 0.36 + f2 * 0.40 + f3 * 0.24) * clamp(fc.detail, 0.35, 1.5);
-                    let pulse = if prof.iris_pulse_amp > 0.01 {
-                        (pose.pulse_phase - tr * 14.0 + (i_theta * 4.0).sin() * 0.9).sin()
+                    let f1 = (th * 64.0 + 3.2 * (i_theta * 9.0 + tr * 8.5).fsin()).fsin();
+                    let f2 = (th * 30.0 - 2.6 * (i_theta * 7.0 - tr * 6.4).fsin()
+                        + 1.4 * (tr * 22.0).fsin())
+                    .fsin();
+                    let f3 = (th * 13.0 + 2.9 * (i_theta * 5.0 + 1.2).fsin() - tr * 5.2).fsin();
+                    fibre = (f1 * 0.36 + f2 * 0.40 + f3 * 0.24) * clamp(detail, 0.35, 1.5);
+                    pulse = if prof.iris_pulse_amp > 0.01 {
+                        (pose.pulse_phase - tr * 14.0 + (i_theta * 4.0).fsin() * 0.9).fsin()
                             * prof.iris_pulse_amp
                     } else {
                         0.0
                     };
-
-                    if fibre + pulse * 0.45 > 0.0 {
+                    let fp = fibre + pulse * 0.45;
+                    if fp > 0.0 {
                         mix_rgb(
-                            &mut out.rgb,
+                            &mut i_rgb,
                             iris.light,
-                            clamp((fibre + pulse * 0.45) * (0.48 + 0.42 * tr), 0.0, 0.92),
+                            clamp(fp * (0.48 + 0.42 * tr), 0.0, 0.92),
                         );
                     } else {
-                        mix_rgb(
-                            &mut out.rgb,
-                            iris.deep,
-                            clamp(-(fibre + pulse * 0.45) * 0.72, 0.0, 0.85),
-                        );
+                        mix_rgb(&mut i_rgb, iris.deep, clamp(-fp * 0.72, 0.0, 0.85));
                     }
-
-                    let spoke = (i_theta * 8.0 + 2.0 * (i_theta * 3.0 + 0.9).sin() + twist).sin();
+                    let spoke = (i_theta * 8.0 + 2.0 * (i_theta * 3.0 + 0.9).fsin() + twist).fsin();
                     if spoke > 0.42 {
-                        mix_rgb(&mut out.rgb, iris.light, (spoke - 0.42) * 0.62 * tr);
+                        mix_rgb(&mut i_rgb, iris.light, (spoke - 0.42) * 0.62 * tr);
                     }
-
                     let col_r = 0.38
-                        + 0.048 * (i_theta * 19.0 + 1.7 * (i_theta * 6.0).sin()).sin()
-                        + 0.02 * (i_theta * 43.0).sin();
+                        + 0.048 * (i_theta * 19.0 + 1.7 * (i_theta * 6.0).fsin()).fsin()
+                        + 0.02 * (i_theta * 43.0).fsin();
                     let d_col = tr - col_r;
-                    let col_bump = gauss(d_col, 0.042);
+                    col_bump = gauss(d_col, 0.042);
                     let lit_side = 0.58 + 0.42 * clamp(-(ca + sa) * 0.72, -1.0, 1.0);
-                    mix_rgb(&mut out.rgb, iris.light, col_bump * 0.52 * lit_side);
-                    mix_rgb(&mut out.rgb, iris.deep, gauss(d_col - 0.072, 0.046) * 0.56);
+                    mix_rgb(&mut i_rgb, iris.light, col_bump * 0.52 * lit_side);
+                    mix_rgb(&mut i_rgb, iris.deep, gauss(d_col - 0.072, 0.046) * 0.56);
                     if tr < col_r {
-                        mix_rgb(
-                            &mut out.rgb,
-                            iris.centre,
-                            0.38 * (1.0 - tr / col_r.max(0.06)),
-                        );
+                        mix_rgb(&mut i_rgb, iris.centre, 0.38 * (1.0 - tr / col_r.max(0.06)));
                     }
-                    mix_rgb(&mut out.rgb, iris.deep, gauss(tr, 0.065) * 0.68);
+                    mix_rgb(&mut i_rgb, iris.deep, gauss(tr, 0.065) * 0.68);
 
                     let mut furrow = 0.0f32;
                     for ring in [0.64f32, 0.77, 0.88] {
                         furrow += gauss(
-                            tr - ring - 0.014 * (i_theta * 11.0 + ring * 19.0).sin(),
+                            tr - ring - 0.014 * (i_theta * 11.0 + ring * 19.0).fsin(),
                             0.015,
-                        ) * (0.32 + 0.68 * (i_theta * 5.0 + ring * 9.0).sin().max(0.0));
+                        ) * (0.32 + 0.68 * (i_theta * 5.0 + ring * 9.0).fsin().max(0.0));
                     }
                     mix_rgb(
-                        &mut out.rgb,
+                        &mut i_rgb,
                         iris.deep,
-                        clamp(furrow, 0.0, 1.0) * 0.48 * fc.detail,
+                        clamp(furrow, 0.0, 1.0) * 0.48 * detail,
                     );
-                    mix_rgb(&mut out.rgb, iris.crypt, crypt_a * 0.92 * fc.detail);
-                    mix_rgb(&mut out.rgb, iris.fleck, fleck_a * 0.90 * fc.detail);
+                    mix_rgb(&mut i_rgb, iris.crypt, crypt_a * 0.92 * detail);
+                    mix_rgb(&mut i_rgb, iris.fleck, fleck_a * 0.90 * detail);
                     mix_rgb(
-                        &mut out.rgb,
+                        &mut i_rgb,
                         flush,
                         flush_amp * (0.28 + 0.24 * fibre.max(0.0) + 0.22 * pulse.max(0.0)),
                     );
 
                     let caustic_dir = clamp(ca * 0.65 + sa * 0.76, 0.0, 1.0);
-                    let caustic = caustic_dir.powf(2.2)
+                    let caustic = caustic_dir.fpow(2.2)
                         * gauss(tr - 0.54, 0.34)
                         * prof.iris_caustic
                         * params.iris_glow
                         * 0.56;
                     if caustic > 0.01 {
-                        out.rgb[0] += (iris.fleck[0] * 0.72 + flush[0] * 0.28) * caustic;
-                        out.rgb[1] += (iris.fleck[1] * 0.72 + flush[1] * 0.28) * caustic;
-                        out.rgb[2] += (iris.fleck[2] * 0.72 + flush[2] * 0.28) * caustic;
+                        i_rgb[0] += (iris.fleck[0] * 0.72 + flush[0] * 0.28) * caustic;
+                        i_rgb[1] += (iris.fleck[1] * 0.72 + flush[1] * 0.28) * caustic;
+                        i_rgb[2] += (iris.fleck[2] * 0.72 + flush[2] * 0.28) * caustic;
                     }
+                    lim = sstep(0.84, 0.995, rn + 0.018 * (i_theta * 15.0 + 2.0).fsin());
+                    mix_rgb(&mut i_rgb, iris.limbus, lim * 0.92 * params.limbus_strength);
+                    let bowl = (0.98 + 0.20 * clamp(-(ca + sa) * 0.65, -1.0, 1.0)) * lid_sh;
+                    i_rgb = [i_rgb[0] * bowl, i_rgb[1] * bowl, i_rgb[2] * bowl];
+                }
 
-                    let lim = sstep(0.84, 0.995, rn + 0.018 * (i_theta * 15.0 + 2.0).sin());
-                    mix_rgb(&mut out.rgb, iris.limbus, lim * 0.92);
-                    scale_rgb(
-                        &mut out.rgb,
-                        (0.98 + 0.20 * clamp(-(ca + sa) * 0.65, -1.0, 1.0)) * lid_sh,
-                    );
+                let mut c_rgb = [
+                    lerp(p_rgb[0], i_rgb[0], iris_mix),
+                    lerp(p_rgb[1], i_rgb[1], iris_mix),
+                    lerp(p_rgb[2], i_rgb[2], iris_mix),
+                ];
+                let rad_a = ia * twist.fcos() - ib * twist.fsin();
+                let rad_b = ia * twist.fsin() + ib * twist.fcos();
+                out.dir_x = r_ax[0] * rad_a + d_ax[0] * rad_b;
+                out.dir_y = r_ax[1] * rad_a + d_ax[1] * rad_b;
+                out.contrast = fibre.abs() * 0.68 + pulse.max(0.0) * 0.32;
+                out.fg_boost = 1.28;
 
-                    let (st, ct) = twist.sin_cos();
-                    let rad_a = ia * ct - ib * st;
-                    let rad_b = ia * st + ib * ct;
-                    out.dir_x = fc.r_ax[0] * rad_a + fc.d_ax[0] * rad_b;
-                    out.dir_y = fc.r_ax[1] * rad_a + fc.d_ax[1] * rad_b;
-                    out.contrast = fibre.abs() * 0.68 + pulse.max(0.0) * 0.32;
-                    out.lum = luma(out.rgb);
-
-                    if lim > 0.58 {
-                        out.reg = CellRegion::Limbus;
-                        if (0.935..1.01).contains(&rn) {
-                            out.edge_mag = out.edge_mag.max(lim);
-                        }
-                        out.norm_x = ca;
-                        out.norm_y = sa;
-                        out.bg_factor = 0.22;
-                    } else if crypt_a > 0.46 {
-                        out.reg = CellRegion::Crypt;
-                        out.bg_factor = 0.14;
-                    } else if fleck_a > 0.48 {
-                        out.reg = CellRegion::Fleck;
-                        out.lum = clamp(out.lum + 0.24, 0.0, 1.0);
-                        out.bg_factor = 0.28;
-                    } else if col_bump > 0.66 {
-                        out.reg = CellRegion::Collarette;
-                        out.lum = clamp(out.lum + 0.14, 0.0, 1.0);
-                        out.bg_factor = 0.32;
+                if iris_mix < 0.35 {
+                    out.reg = if pf > 0.86 {
+                        CellRegion::PupilRim
                     } else {
-                        out.reg = CellRegion::Iris;
-                        out.bg_factor = 0.34;
-                    }
-                    out.fg_boost = 1.28;
+                        CellRegion::Pupil
+                    };
+                    out.bg_factor = 0.0;
+                    out.fg_boost = 1.15;
+                } else if lim > 0.58 {
+                    out.reg = CellRegion::Limbus;
+                    out.edge_mag = out.edge_mag.max(lim);
+                    out.norm_x = ca;
+                    out.norm_y = sa;
+                    out.bg_factor = 0.22;
+                } else if crypt_a > 0.46 {
+                    out.reg = CellRegion::Crypt;
+                    out.bg_factor = 0.14;
+                } else if fleck_a > 0.48 {
+                    out.reg = CellRegion::Fleck;
+                    out.bg_factor = 0.28;
+                } else if col_bump > 0.66 {
+                    out.reg = CellRegion::Collarette;
+                    out.bg_factor = 0.32;
+                } else {
+                    out.reg = CellRegion::Iris;
+                    out.bg_factor = 0.34;
                 }
 
-                if ps.heart_w > 0.005 {
-                    Self::shade_heart_overlay(
-                        &mut out.rgb,
-                        un,
-                        vn,
-                        pf,
-                        ps.heart_w,
-                        ps.heart_sd,
-                        ps.heart_pulse,
-                        lid_sh,
-                        config,
-                        &mut out.reg,
-                        &mut out.edge_mag,
-                        &mut out.lum,
-                        &mut out.bg_factor,
-                        &mut out.fg_boost,
-                    );
-                }
+                Self::blend_heart_pupil(
+                    &mut c_rgb,
+                    pf,
+                    pe.heart_blend,
+                    vn,
+                    iris_mix,
+                    config,
+                    lid_sh,
+                    &mut out.reg,
+                    &mut out.fg_boost,
+                );
 
-                if rn > 0.985 {
-                    let edge = 1.0 - sstep(0.985, 1.045, rn);
-                    out.rgb[0] = lerp(s_rgb[0], out.rgb[0], edge);
-                    out.rgb[1] = lerp(s_rgb[1], out.rgb[1], edge);
-                    out.rgb[2] = lerp(s_rgb[2], out.rgb[2], edge);
-                    if edge < 0.42 {
-                        out.reg = CellRegion::Limbus;
-                        out.bg_factor = 0.24;
-                    }
+                let edge = if rn > 0.985 {
+                    1.0 - sstep(0.985, 1.045, rn)
+                } else {
+                    1.0
+                };
+                out.rgb = [
+                    lerp(s_rgb[0], c_rgb[0], edge),
+                    lerp(s_rgb[1], c_rgb[1], edge),
+                    lerp(s_rgb[2], c_rgb[2], edge),
+                ];
+                if (pf - 1.0).abs() < 0.09 || (rn - 1.0).abs() < 0.07 {
+                    out.needs_aa = true;
                 }
             }
 
-            // Entity corneal mullion window reflection
-            let ccx = fc.f[0] * 0.46;
-            let ccy = fc.f[1] * 0.46;
+            // Corneal catchlights (window + mullions + specular core + lower-right pin)
+            let ccx = f[0] * 0.46;
+            let ccy = f[1] * 0.46;
             let rc = 0.64;
             let cdx = x - ccx;
             let cdy = y - ccy;
@@ -3363,13 +3106,13 @@ impl EyeRenderer {
             if cd < rc {
                 let cz = (rc * rc - cd * cd).sqrt();
                 let w = 1.0 - sstep(0.76, 0.98, cd / rc);
-                let (nnx, nny, nnz) = (cdx / rc, cdy / rc, cz / rc);
-                let moist = (0.78 + pose.moisture * 0.30) * fc.refl;
-                let spec_dot = (nnx * HALF_M[0] + nny * HALF_M[1] + nnz * HALF_M[2]).max(0.0);
-                let core = spec_dot.powf(280.0) * 1.45 * w;
-                let halo = spec_dot.powf(36.0) * 0.14 * w;
-                let rxr = 2.0 * nnz * nnx;
-                let ryr = 2.0 * nnz * nny;
+                let (nx, ny, nz) = (cdx / rc, cdy / rc, cz / rc);
+                let moist = (0.78 + pose.moisture * 0.30) * refl;
+                let spec_dot = (nx * fc.half[0] + ny * fc.half[1] + nz * fc.half[2]).max(0.0);
+                let core = spec_dot.powi(280) * 1.45 * w;
+                let halo = spec_dot.powi(36) * 0.14 * w;
+                let rxr = 2.0 * nz * nx;
+                let ryr = 2.0 * nz * ny;
                 let wx = 1.0 - sstep(0.08, 0.145, (rxr + 0.54).abs());
                 let wy = 1.0 - sstep(0.13, 0.21, (ryr + 0.46).abs());
                 let mullion = if (rxr + 0.54).abs() < 0.015 || (ryr + 0.46).abs() < 0.013 {
@@ -3378,7 +3121,7 @@ impl EyeRenderer {
                     1.0
                 };
                 let win = wx * wy * mullion * 0.62 * w;
-                let pin = (nnx * 0.56 + nny * 0.52 + nnz * 0.64).max(0.0).powf(210.0) * 0.90 * w;
+                let pin = (nx * 0.56 + ny * 0.52 + nz * 0.64).max(0.0).powi(210) * 0.90 * w;
                 if pin > 0.08 {
                     mix_rgb(&mut out.rgb, C_FILL, clamp(pin * 0.72, 0.0, 0.68));
                 }
@@ -3395,569 +3138,1029 @@ impl EyeRenderer {
                     );
                     if hi > 0.32 {
                         out.reg = CellRegion::Catchlight;
-                        out.lum = clamp(0.38 + hi * 0.70, 0.0, 1.0);
                         out.bg_factor = 0.14;
                         out.fg_boost = 1.18;
                     }
                 }
             }
 
-            if !matches!(out.reg, CellRegion::Catchlight) && d_low < 0.045 + pose.tear_pool * 0.068
+            if d_edge < fc.edge_band * 0.9 {
+                out.needs_aa = true;
+                out.edge_mag = out.edge_mag.max(1.0 - d_edge / (fc.edge_band * 0.9));
+                let slope = if d_up < d_low {
+                    ap.upper_slope
+                } else {
+                    ap.lower_slope
+                };
+                let nl = h2(slope, 1.0);
+                out.norm_x = (if d_up < d_low { slope } else { -slope }) / nl;
+                out.norm_y = (if d_up < d_low { -1.0 } else { 1.0 }) / nl;
+            }
+            out.lum = luminance(out.rgb[0], out.rgb[1], out.rgb[2]);
+        } else {
+            // Sculpted muscular mantle + cilia + filaments + spores
+            let r2 = x * x + y * y;
+            let max_mr = self.max_mantle_r;
+            if r2 > max_mr * max_mr
+                && self.strand_cov[s_idx] <= 0.10
+                && self.spore_cov[s_idx] <= 0.16
             {
-                let tear = gauss(d_low - 0.012, 0.011)
-                    * (0.22 + 0.78 * gauss(x + 0.04, 0.76))
-                    * pose.moisture
-                    * fc.refl;
-                if tear > 0.36 {
+                return out;
+            }
+            let rad = r2.sqrt();
+            let (theta, outer_r) = if rad < 2.35 {
+                let th = y.fatan2(x);
+                (th, self.sample_mantle_r(th))
+            } else {
+                (0.0, 1.0)
+            };
+            let u_body = rad / outer_r;
+
+            if u_body > 1.015 {
+                let scov = self.strand_cov[s_idx];
+                if scov > 0.10 {
+                    let is_cilium = self.strand_kind[s_idx] == 1;
+                    let a = clamp(scov, 0.0, 1.0);
+                    let fade = clamp(1.0 - (u_body - 1.0) * 1.15, 0.22, 1.0);
+                    out.rgb = org.cilia;
+                    mix_rgb(&mut out.rgb, org.ridge, 0.26);
                     mix_rgb(
                         &mut out.rgb,
-                        C_WHITE,
-                        clamp((tear - 0.28) * 0.88, 0.0, 0.88),
+                        flush,
+                        flush_amp * if is_cilium { 0.42 } else { 0.30 },
                     );
-                    out.reg = CellRegion::Meniscus;
-                    out.lum = clamp(tear * 0.68, 0.26, 0.94);
-                }
-            }
-            return out;
-        }
-
-        // Entity floating mantle & outer void
-        let r2 = x * x + y * y;
-        if r2 >= 2.35 * 2.35 && self.strand_cov[si] <= 0.08 && self.spore_cov[si] <= 0.16 {
-            return out;
-        }
-        let rad = r2.sqrt();
-        let (theta, outer_r) = if rad < 2.35 {
-            let th = y.atan2(x);
-            (th, self.sample_mantle_r(th))
-        } else {
-            (0.0, 1.0)
-        };
-        let u_body = rad / outer_r;
-
-        if u_body > 1.015 {
-            let scov = self.strand_cov[si];
-            if scov > 0.08 {
-                let is_cilium = self.strand_kind[si] == 1;
-                let fade = 1.0
-                    - sstep(
-                        if is_cilium { 1.24 } else { 1.85 },
-                        if is_cilium { 1.48 } else { 2.35 },
-                        u_body,
-                    );
-                out.rgb = org.cilia;
-                mix_rgb(&mut out.rgb, org.ridge, 0.26);
-                mix_rgb(
-                    &mut out.rgb,
-                    flush,
-                    flush_amp * if is_cilium { 0.42 } else { 0.30 },
-                );
-                let vis = (0.48 + 0.78 * scov) * fade * if is_cilium { 1.02 } else { 0.92 };
-                scale_rgb(&mut out.rgb, vis);
-                out.reg = if is_cilium {
-                    CellRegion::Cilia
-                } else {
-                    CellRegion::Filament
-                };
-                out.lum = clamp(
-                    scov * fade * if is_cilium { 0.78 } else { 0.62 },
-                    0.12,
-                    0.92,
-                );
-                out.dir_x = self.strand_dx[si];
-                out.dir_y = self.strand_dy[si];
-                out.fg_boost = 1.05;
-                out.alpha = clamp(scov * fade, 0.0, 1.0);
-            } else {
-                let sp = self.spore_cov[si];
-                if sp > 0.16 {
-                    let sv = (0.42 + sp * 0.58) * 0.72;
-                    let k = flush_amp * 0.35 + 0.12;
-                    out.rgb = [
-                        lerp(org.cilia[0], flush[0], k) * sv,
-                        lerp(org.cilia[1], flush[1], k) * sv,
-                        lerp(org.cilia[2], flush[2], k) * sv,
-                    ];
-                    out.reg = CellRegion::Spore;
-                    out.lum = sp * 0.62;
-                    out.alpha = sp * 0.58;
-                }
-            }
-            return out;
-        }
-
-        let (sa, ca) = theta.sin_cos();
-        let edge_alpha = 1.0 - sstep(0.93, 1.025, u_body);
-        if edge_alpha <= 0.01 {
-            return out;
-        }
-        out.is_body = true;
-        out.alpha = edge_alpha;
-
-        let d_up = ap.upper - y;
-        let d_low = y - ap.lower;
-        let tension = clamp(prof.hood_tension * params.hood_depth, 0.0, 1.4);
-        let dome = clamp(u_body, 0.0, 1.0);
-        let mut nx = ca * dome * 0.88;
-        let mut ny = sa * dome * 0.88;
-        let mut nz = (1.0 - nx * nx - ny * ny).max(0.08).sqrt();
-
-        let pleat_warp = fbm2(x * 2.6 + 5.1, y * 2.6 + 11.3) * 1.4;
-        let pleat = (theta * 30.0 + pleat_warp).sin();
-        let pleat2 = (theta * 15.0 - pleat_warp * 0.7 + 1.4).sin();
-        let pleat_mask = sstep(0.42, 0.74, u_body) * (1.0 - sstep(0.88, 1.0, u_body));
-        let pleat_amp = (0.14 + tension * 0.24) * pleat_mask * clamp(fc.detail, 0.4, 1.5);
-
-        let outer_crest = gauss(u_body - 0.84, 0.075);
-        let mid_sulcus = gauss(u_body - 0.71, 0.055);
-        let inner_crest = if ap.in_range {
-            gauss(y - ap.upper_crease, 0.048) * ap.su + gauss(y - ap.lower_crease, 0.048) * ap.sl
-        } else {
-            0.0
-        };
-        let crease_groove = if ap.in_range {
-            gauss(y - ap.upper_crease, 0.022)
-                * clamp(ap.su * 1.5, 0.0, 1.0)
-                * (0.45 + 0.55 * pose.lid)
-                + gauss(y - ap.lower_crease, 0.024)
-                    * clamp(ap.sl * 1.5, 0.0, 1.0)
-                    * (0.45 + 0.55 * pose.lid)
-        } else {
-            0.0
-        };
-
-        let d_pleat = (theta * 30.0 + pleat_warp).cos() * pleat_amp * 1.1;
-        nx += -sa * d_pleat + ca * (outer_crest * 0.28 - mid_sulcus * 0.26);
-        ny += ca * d_pleat + sa * (outer_crest * 0.28 - mid_sulcus * 0.26);
-        let nl = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-5);
-        nx /= nl;
-        ny /= nl;
-        nz /= nl;
-
-        let key = (nx * LIGHT_M[0] + ny * LIGHT_M[1] + nz * LIGHT_M[2]).max(0.0);
-        let rim = (1.0 - nz).max(0.0).powf(1.8)
-            * (0.38 + 0.62 * (nx * RIM[0] + ny * RIM[1] + nz * RIM[2]).max(0.0));
-        let spec_dot = (nx * HALF_M[0] + ny * HALF_M[1] + nz * HALF_M[2]).max(0.0);
-        let s2 = spec_dot * spec_dot;
-        let s4 = s2 * s2;
-        let spec = s4 * s4 * s4 * (0.24 + pose.moisture * 0.14) * fc.refl;
-
-        let mut sh = 0.26
-            + 0.62 * key
-            + rim * 0.56
-            + (pleat * 0.65 + pleat2 * 0.35) * pleat_amp * 0.72
-            + outer_crest * 0.16
-            - mid_sulcus * 0.20
-            - inner_crest * 0.09
-            - crease_groove * 0.30;
-
-        let mut hood_mask = 0.0f32;
-        if ap.in_range && y <= ap.upper && y >= ap.upper_crease {
-            let p = clamp(
-                (y - ap.upper_crease) / (ap.upper - ap.upper_crease).max(0.03),
-                0.0,
-                1.0,
-            );
-            hood_mask = clamp(ap.su * 1.9, 0.0, 1.0);
-            let bulge = gauss(
-                h2(
-                    (x - fc.f[0] * 0.46) / 0.62,
-                    (p - 0.52 - fc.f[1] * 0.30) / 0.62,
-                ),
-                1.0,
-            );
-            sh += hood_mask * (-0.08 + 0.18 * (PI * p).sin() - 0.20 * p * p * p + 0.14 * bulge);
-            if pose.lid < 0.35 {
-                sh -=
-                    (1.0 - pose.lid / 0.35) * 0.06 * (x * 16.0 + pleat_warp * 0.6).sin().abs() * p;
-            }
-        } else if ap.in_range && y >= ap.lower && y <= ap.lower_crease {
-            let p = clamp(
-                (y - ap.lower) / (ap.lower_crease - ap.lower).max(0.03),
-                0.0,
-                1.0,
-            );
-            hood_mask = clamp(ap.sl * 1.9, 0.0, 1.0);
-            sh += hood_mask * (0.14 * (PI * clamp(p * 1.12, 0.0, 1.0)).sin() - 0.12 * p);
-        }
-
-        let cleft = gauss(
-            h2((x - ap.left_x + 0.10) / 0.24, (y - ap.midline) / 0.065),
-            1.0,
-        )
-        .max(gauss(
-            h2((x - ap.right_x - 0.10) / 0.24, (y - ap.midline) / 0.065),
-            1.0,
-        ));
-        sh -= cleft * 0.42;
-        sh *= 0.42 + 0.58 * (1.0 - sstep(0.84, 1.01, u_body));
-        sh += (fbm2(x * 4.2 + 19.3, y * 4.2 + 7.7) - 0.5) * 0.14 * fc.detail;
-        sh = clamp(sh, 0.0, 1.25);
-
-        if sh < 0.42 {
-            out.rgb = org.deep;
-            mix_rgb(&mut out.rgb, org.shadow, sh / 0.42);
-        } else if sh < 0.78 {
-            out.rgb = org.shadow;
-            mix_rgb(&mut out.rgb, org.base, (sh - 0.42) / 0.36);
-        } else {
-            out.rgb = org.base;
-            mix_rgb(&mut out.rgb, org.light, clamp((sh - 0.78) / 0.36, 0.0, 1.0));
-        }
-
-        let chroma_wave = fbm2(x * 3.1 - pose.time * 0.12, y * 3.1 + pose.time * 0.08);
-        if chroma_wave > 0.48 {
-            let cm = (chroma_wave - 0.48) * 1.65;
-            mix_rgb(&mut out.rgb, org.chroma, clamp(cm * 0.48, 0.0, 0.55));
-            mix_rgb(&mut out.rgb, flush, clamp(cm * flush_amp * 0.62, 0.0, 0.68));
-        }
-        mix_rgb(
-            &mut out.rgb,
-            flush,
-            flush_amp * (0.14 + outer_crest * 0.18 + hood_mask * 0.12),
-        );
-        mix_rgb(
-            &mut out.rgb,
-            org.sulcus,
-            clamp(
-                mid_sulcus * 0.48 + crease_groove * 0.62 + cleft * 0.72,
-                0.0,
-                0.85,
-            ),
-        );
-
-        let mut pap_hit = 0.0f32;
-        if u_body > 0.60 && u_body < 0.96 {
-            for (k, pa) in self.tables.papillae.iter().enumerate() {
-                let dx = x - self.papilla_x[k];
-                let dy = y - self.papilla_y[k];
-                if dx.abs() > pa.r * 1.4 || dy.abs() > pa.r * 1.4 {
-                    continue;
-                }
-                let pd = h2(dx, dy) / pa.r;
-                if pd < 1.2 {
-                    pap_hit = pap_hit.max((1.0 - sstep(0.20, 1.15, pd)) * pa.bright);
-                }
-            }
-        }
-        if pap_hit > 0.08 {
-            mix_rgb(&mut out.rgb, org.ridge, pap_hit * 0.62);
-            mix_rgb(&mut out.rgb, flush, pap_hit * flush_amp * 0.42);
-        }
-        if spec > 0.05 {
-            mix_rgb(
-                &mut out.rgb,
-                org.ridge,
-                clamp(
-                    spec * (0.65 + outer_crest * 0.60 + hood_mask * 0.45),
-                    0.0,
-                    0.92,
-                ),
-            );
-        }
-        if rim > 0.18 {
-            mix_rgb(
-                &mut out.rgb,
-                org.ridge,
-                clamp((rim - 0.18) * 0.55, 0.0, 0.50),
-            );
-        }
-
-        let mut is_margin = false;
-        if ap.in_range {
-            let on_up = d_up >= -0.008 && d_up < fc.edge_band * 1.45;
-            let on_low = d_low >= -0.008 && d_low < fc.edge_band * 1.45;
-            if on_up || on_low {
-                let d = if on_up { d_up.max(0.0) } else { d_low.max(0.0) };
-                let s_env = if on_up { ap.su } else { ap.sl };
-                let lip = gauss(d - 0.008, 0.024) * clamp(s_env * 2.6, 0.22, 1.0);
-                mix_rgb(&mut out.rgb, org.deep, lip * 0.78);
-                mix_rgb(
-                    &mut out.rgb,
-                    org.ridge,
-                    gauss(d - 0.038, 0.018) * s_env * 0.45,
-                );
-                if d < fc.edge_band * 0.95 {
-                    is_margin = true;
-                    out.edge_mag = out.edge_mag.max(1.0 - d / (fc.edge_band * 0.95));
-                    let slope = if on_up {
-                        ap.upper_slope
+                    let vis = (0.48 + 0.78 * a) * fade * if is_cilium { 1.02 } else { 0.92 };
+                    out.rgb = [out.rgb[0] * vis, out.rgb[1] * vis, out.rgb[2] * vis];
+                    out.reg = if is_cilium {
+                        CellRegion::Cilia
                     } else {
-                        ap.lower_slope
+                        CellRegion::Filament
                     };
-                    let sl_len = h2(slope, 1.0);
-                    out.norm_x = if on_up { slope } else { -slope } / sl_len;
-                    out.norm_y = if on_up { -1.0 } else { 1.0 } / sl_len;
+                    out.lum = clamp(a * fade * if is_cilium { 0.78 } else { 0.62 }, 0.12, 0.92);
+                    out.dir_x = self.strand_dx[s_idx];
+                    out.dir_y = self.strand_dy[s_idx];
+                    out.fg_boost = 1.05;
+                    out.alpha = clamp(a * fade, 0.0, 1.0);
+                } else {
+                    let sp = self.spore_cov[s_idx];
+                    if sp > 0.16 {
+                        let sv = (0.42 + sp * 0.58) * 0.72;
+                        out.rgb = org.cilia;
+                        mix_rgb(&mut out.rgb, flush, flush_amp * 0.35 + 0.12);
+                        out.rgb = [out.rgb[0] * sv, out.rgb[1] * sv, out.rgb[2] * sv];
+                        out.reg = CellRegion::Spore;
+                        out.lum = sp * 0.62;
+                        out.alpha = sp * 0.58;
+                    }
                 }
-            }
-        }
+            } else {
+                let edge_alpha = 1.0 - sstep(0.93, 1.025, u_body);
+                if edge_alpha > 0.01 {
+                    let (sa, ca) = if rad > 1e-5 {
+                        let inv_r = 1.0 / rad;
+                        (y * inv_r, x * inv_r)
+                    } else {
+                        (0.0, 1.0)
+                    };
+                    out.is_body = true;
+                    out.alpha = edge_alpha;
+                    let d_up = ap.upper - y;
+                    let d_low = y - ap.lower;
+                    let tension = clamp(prof.hood_tension * params.hood_depth, 0.0, 1.4);
 
-        let rim_band = (fc.cell_world_y * 0.85).max(0.024);
-        let d_out_rim = (outer_r - rad).abs();
-        if d_out_rim < rim_band {
-            out.edge_mag = out
-                .edge_mag
-                .max(clamp(1.0 - d_out_rim / rim_band, 0.0, 1.0));
-            out.norm_x = ca;
-            out.norm_y = sa;
-        }
+                    let dome = clamp(u_body, 0.0, 1.0);
+                    let mut nx = ca * dome * 0.88;
+                    let mut ny = sa * dome * 0.88;
+                    let mut nz = (1.0 - nx * nx - ny * ny).max(0.08).sqrt();
 
-        scale_rgb(&mut out.rgb, 0.55 + 0.45 * edge_alpha);
-        out.lum = luma(out.rgb);
-        out.contrast = pleat.abs() * pleat_mask * 0.85;
-        out.dir_x = ca;
-        out.dir_y = sa;
-        out.bg_factor = 0.20 * edge_alpha;
-        out.fg_boost = 1.12;
+                    let pleat_warp = fbm2(x * 2.6 + 5.1, y * 2.6 + 11.3) * 1.4;
+                    let (pleat, pleat_cos) = (theta * 30.0 + pleat_warp).fsin_cos();
+                    let pleat2 = (theta * 15.0 - pleat_warp * 0.7 + 1.4).fsin();
+                    let pleat_mask = sstep(0.42, 0.74, u_body) * (1.0 - sstep(0.88, 1.0, u_body));
+                    let pleat_amp = (0.14 + tension * 0.24)
+                        * pleat_mask
+                        * clamp(detail * params.mantle_pleats, 0.15, 1.8);
 
-        if is_margin {
-            out.reg = CellRegion::LidMargin;
-        } else if pap_hit > 0.68 || spec > 0.42 {
-            out.reg = CellRegion::MantleRidge;
-            out.lum = clamp(out.lum + 0.08, 0.0, 0.90);
-            out.bg_factor = 0.24 * edge_alpha;
-        } else if crease_groove > 0.42 || cleft > 0.52 || mid_sulcus > 0.72 {
-            out.reg = CellRegion::Sulcus;
-            out.dir_x = -sa;
-            out.dir_y = ca;
-            out.bg_factor = 0.14 * edge_alpha;
-        } else if hood_mask > 0.20 {
-            out.reg = CellRegion::Lid;
-            out.dir_x = -sa;
-            out.dir_y = ca;
-        } else {
-            out.reg = CellRegion::Mantle;
-        }
+                    let outer_crest = gauss(u_body - 0.84, 0.075);
+                    let mid_sulcus = gauss(u_body - 0.71, 0.055);
+                    let inner_crest = if ap.in_range {
+                        gauss(y - ap.upper_crease, 0.048) * ap.su
+                            + gauss(y - ap.lower_crease, 0.048) * ap.sl
+                    } else {
+                        0.0
+                    };
+                    let crease_groove = if ap.in_range {
+                        (gauss(y - ap.upper_crease, 0.022) * clamp(ap.su * 1.5, 0.0, 1.0)
+                            + gauss(y - ap.lower_crease, 0.024) * clamp(ap.sl * 1.5, 0.0, 1.0))
+                            * (0.45 + 0.55 * pose.lid)
+                    } else {
+                        0.0
+                    };
 
-        let scov = self.strand_cov[si];
-        if scov > 0.24 && u_body > 0.72 {
-            let k = clamp((scov - 0.24) * 1.1, 0.0, 1.0);
-            mix_rgb(&mut out.rgb, org.cilia, k * 0.78);
-            mix_rgb(&mut out.rgb, org.ridge, k * 0.20);
-            if scov > 0.38 {
-                out.reg = CellRegion::Cilia;
-                out.dir_x = self.strand_dx[si];
-                out.dir_y = self.strand_dy[si];
-                out.lum = clamp(out.lum + 0.22 * k, 0.25, 0.96);
-            }
-        }
-        out
-    }
+                    let d_pleat = pleat_cos * pleat_amp * 1.1;
+                    nx += -sa * d_pleat + ca * (outer_crest * 0.28 - mid_sulcus * 0.26);
+                    ny += ca * d_pleat + sa * (outer_crest * 0.28 - mid_sulcus * 0.26);
+                    let nl = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-5);
+                    nx /= nl;
+                    ny /= nl;
+                    nz /= nl;
 
-    fn apply_tears(
-        &self,
-        x: f32,
-        y: f32,
-        out: &mut SampleOut,
-        reflections: f32,
-        is_pixel: bool,
-        aa: f32,
-    ) {
-        for td in &self.tear_anchors {
-            let dx = x - td.cx;
-            let dy = y - td.cy;
-            if y >= td.ay - 0.01 && y < td.cy - td.ry * 0.35 && td.swell > 0.85 {
-                let u_trail = clamp((y - td.ay) / (td.cy - td.ay).max(0.04), 0.0, 1.0);
-                let tx = lerp(td.ax, td.cx, u_trail);
-                let t_dist = (x - tx).abs();
-                let t_w = td.rx * (0.28 + 0.25 * u_trail);
-                if t_dist < t_w * 1.8 {
-                    let tv = (1.0 - sstep(0.15, 1.0, t_dist / t_w))
-                        * u_trail
-                        * td.alpha
-                        * 0.34
-                        * reflections;
-                    if tv > 0.03 {
-                        mix_rgb(&mut out.rgb, [214.0, 232.0, 250.0], tv * 0.58);
-                        out.is_body = true;
-                        out.alpha = out.alpha.max(tv);
-                        if !is_pixel && tv > 0.14 && matches!(out.reg, CellRegion::Skin) {
-                            out.reg = CellRegion::TearTrail;
+                    let key = (nx * fc.light[0] + ny * fc.light[1] + nz * fc.light[2]).max(0.0);
+                    let rim = (1.0 - nz).max(0.0).fpow(1.8)
+                        * (0.38
+                            + 0.62 * (nx * fc.rim[0] + ny * fc.rim[1] + nz * fc.rim[2]).max(0.0));
+                    let spec_m = (nx * fc.half[0] + ny * fc.half[1] + nz * fc.half[2]).max(0.0);
+                    let spec = spec_m.powi(12) * (0.24 + pose.moisture * 0.14) * refl;
+
+                    let mut sh = 0.26
+                        + 0.62 * key
+                        + rim * 0.56
+                        + (pleat * 0.65 + pleat2 * 0.35) * pleat_amp * 0.72
+                        + outer_crest * 0.16
+                        - mid_sulcus * 0.20
+                        - inner_crest * 0.09
+                        - crease_groove * 0.30;
+
+                    let mut hood_mask = 0.0f32;
+                    if ap.in_range && y <= ap.upper && y >= ap.upper_crease {
+                        let p = clamp(
+                            (y - ap.upper_crease) / (ap.upper - ap.upper_crease).max(0.03),
+                            0.0,
+                            1.0,
+                        );
+                        hood_mask = clamp(ap.su * 1.9, 0.0, 1.0);
+                        let bulge = gauss(
+                            h2((x - f[0] * 0.46) / 0.62, (p - 0.52 - f[1] * 0.30) / 0.62),
+                            1.0,
+                        );
+                        sh += hood_mask
+                            * (-0.08 + 0.18 * (PI * p).fsin() - 0.20 * p * p * p + 0.14 * bulge);
+                    } else if ap.in_range && y >= ap.lower && y <= ap.lower_crease {
+                        let p = clamp(
+                            (y - ap.lower) / (ap.lower_crease - ap.lower).max(0.03),
+                            0.0,
+                            1.0,
+                        );
+                        hood_mask = clamp(ap.sl * 1.9, 0.0, 1.0);
+                        sh +=
+                            hood_mask * (0.14 * (PI * clamp(p * 1.12, 0.0, 1.0)).fsin() - 0.12 * p);
+                    }
+
+                    let cleft = gauss(
+                        h2((x - ap.left_x + 0.10) / 0.24, (y - ap.midline) / 0.065),
+                        1.0,
+                    )
+                    .max(gauss(
+                        h2((x - ap.right_x - 0.10) / 0.24, (y - ap.midline) / 0.065),
+                        1.0,
+                    ));
+                    sh -= cleft * 0.42;
+                    sh *= 0.42 + 0.58 * (1.0 - sstep(0.84, 1.01, u_body));
+                    sh += (fbm2(x * 4.2 + 19.3, y * 4.2 + 7.7) - 0.5) * 0.14 * detail;
+                    sh = clamp(sh, 0.0, 1.25);
+
+                    if sh < 0.42 {
+                        out.rgb = org.deep;
+                        mix_rgb(&mut out.rgb, org.shadow, sh / 0.42);
+                    } else if sh < 0.78 {
+                        out.rgb = org.shadow;
+                        mix_rgb(&mut out.rgb, org.base, (sh - 0.42) / 0.36);
+                    } else {
+                        out.rgb = org.base;
+                        mix_rgb(&mut out.rgb, org.light, clamp((sh - 0.78) / 0.36, 0.0, 1.0));
+                    }
+
+                    let chroma_wave = fbm2(x * 3.1 - pose.time * 0.12, y * 3.1 + pose.time * 0.08);
+                    if chroma_wave > 0.48 {
+                        let cm = (chroma_wave - 0.48) * 1.65;
+                        mix_rgb(&mut out.rgb, org.chroma, clamp(cm * 0.48, 0.0, 0.55));
+                        mix_rgb(&mut out.rgb, flush, clamp(cm * flush_amp * 0.62, 0.0, 0.68));
+                    }
+                    mix_rgb(
+                        &mut out.rgb,
+                        flush,
+                        flush_amp * (0.14 + outer_crest * 0.18 + hood_mask * 0.12),
+                    );
+                    mix_rgb(
+                        &mut out.rgb,
+                        org.sulcus,
+                        clamp(
+                            mid_sulcus * 0.48 + crease_groove * 0.62 + cleft * 0.72,
+                            0.0,
+                            0.85,
+                        ),
+                    );
+
+                    let pap_hit = if u_body > 0.60 && u_body < 0.96 {
+                        self.papilla_cov[s_idx]
+                    } else {
+                        0.0
+                    };
+                    if pap_hit > 0.08 {
+                        mix_rgb(&mut out.rgb, org.ridge, pap_hit * 0.62);
+                        mix_rgb(&mut out.rgb, flush, pap_hit * flush_amp * 0.42);
+                    }
+                    if spec > 0.05 {
+                        mix_rgb(
+                            &mut out.rgb,
+                            org.ridge,
+                            clamp(
+                                spec * (0.65 + outer_crest * 0.60 + hood_mask * 0.45),
+                                0.0,
+                                0.92,
+                            ),
+                        );
+                    }
+                    if rim > 0.18 {
+                        mix_rgb(
+                            &mut out.rgb,
+                            org.ridge,
+                            clamp((rim - 0.18) * 0.55, 0.0, 0.50),
+                        );
+                    }
+
+                    let mut is_margin = false;
+                    if ap.in_range {
+                        let on_up = d_up >= -0.008 && d_up < fc.edge_band * 1.45;
+                        let on_low = d_low >= -0.008 && d_low < fc.edge_band * 1.45;
+                        if on_up || on_low {
+                            let d = if on_up { d_up.max(0.0) } else { d_low.max(0.0) };
+                            let env = if on_up { ap.su } else { ap.sl };
+                            let lip = gauss(d - 0.008, 0.024) * clamp(env * 2.6, 0.22, 1.0);
+                            mix_rgb(&mut out.rgb, org.deep, lip * 0.78);
+                            mix_rgb(
+                                &mut out.rgb,
+                                org.ridge,
+                                gauss(d - 0.038, 0.018) * env * 0.45,
+                            );
+                            if d < fc.edge_band * 0.95 {
+                                is_margin = true;
+                                out.needs_aa = true;
+                                out.edge_mag = out.edge_mag.max(1.0 - d / (fc.edge_band * 0.95));
+                                let slope = if on_up {
+                                    ap.upper_slope
+                                } else {
+                                    ap.lower_slope
+                                };
+                                let sl_len = h2(slope, 1.0);
+                                out.norm_x = (if on_up { slope } else { -slope }) / sl_len;
+                                out.norm_y = (if on_up { -1.0 } else { 1.0 }) / sl_len;
+                            }
+                        }
+                    }
+
+                    let rim_band = (fc.cell_world_y * 0.85).max(0.024);
+                    let d_out_rim = (outer_r - rad).abs();
+                    if d_out_rim < rim_band {
+                        out.edge_mag =
+                            out.edge_mag
+                                .max(clamp(1.0 - d_out_rim / rim_band, 0.0, 1.0));
+                        out.norm_x = ca;
+                        out.norm_y = sa;
+                    }
+
+                    let ef = 0.55 + 0.45 * edge_alpha;
+                    out.rgb = [out.rgb[0] * ef, out.rgb[1] * ef, out.rgb[2] * ef];
+                    out.lum = luminance(out.rgb[0], out.rgb[1], out.rgb[2]);
+                    out.contrast = pleat.abs() * pleat_mask * 0.85;
+                    out.dir_x = ca;
+                    out.dir_y = sa;
+                    out.bg_factor = 0.20 * edge_alpha;
+                    out.fg_boost = 1.12;
+
+                    if is_margin {
+                        out.reg = CellRegion::LidMargin;
+                    } else if pap_hit > 0.68 || spec > 0.42 {
+                        out.reg = CellRegion::MantleRidge;
+                        out.lum = clamp(out.lum + 0.08, 0.0, 0.90);
+                    } else if crease_groove > 0.42 || cleft > 0.52 || mid_sulcus > 0.72 {
+                        out.reg = CellRegion::Sulcus;
+                        out.dir_x = -sa;
+                        out.dir_y = ca;
+                    } else if hood_mask > 0.20 {
+                        out.reg = CellRegion::Lid;
+                        out.dir_x = -sa;
+                        out.dir_y = ca;
+                    } else {
+                        out.reg = CellRegion::Mantle;
+                    }
+
+                    let scov = self.strand_cov[s_idx];
+                    if scov > 0.24 && u_body > 0.72 {
+                        let k = clamp((scov - 0.24) * 1.1, 0.0, 1.0);
+                        mix_rgb(&mut out.rgb, org.cilia, k * 0.78);
+                        mix_rgb(&mut out.rgb, org.ridge, k * 0.20);
+                        if scov > 0.38 {
+                            out.reg = CellRegion::Cilia;
+                            out.dir_x = self.strand_dx[s_idx];
+                            out.dir_y = self.strand_dy[s_idx];
+                            out.lum = clamp(out.lum + 0.22 * k, 0.25, 0.96);
                         }
                     }
                 }
             }
-            if dx.abs() > td.rx * 1.9 || dy < -td.ry * 1.8 || dy > td.ry * 1.65 {
-                continue;
+        }
+
+        if !self.tear_anchors.is_empty() {
+            self.apply_tears(x, y, &mut out, refl, fc.is_pixel, fc.aa);
+        }
+        out
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn sample_point(
+        &self,
+        assets: &AnatomyAssets,
+        x: f32,
+        y: f32,
+        s_idx: usize,
+        ap: &ApertureSlice,
+        pose: &EyePose,
+        config: &EyeConfig,
+        params: &AnatomyParams,
+        fc: &FrameCtx,
+    ) -> SampleOut {
+        let mut s = match fc.anatomy {
+            AnatomyId::Masculine => {
+                let rig = fc.rig.as_ref().unwrap();
+                self.shade_masculine_sample(assets, x, y, s_idx, ap, rig, pose, config, params, fc)
             }
-            let sd = h2(
-                (dx - td.rx * 0.12) / (td.rx * 1.08),
-                (dy - td.ry * 0.22) / (td.ry * 1.02),
-            );
-            if sd < 1.25 && sd > 0.60 {
-                mix_rgb(
-                    &mut out.rgb,
-                    C_TEAR_SHADOW,
-                    (1.0 - sstep(0.75, 1.22, sd)) * 0.38 * td.alpha,
-                );
+            AnatomyId::Feminine => {
+                self.shade_feminine_sample(x, y, s_idx, ap, pose, config, params, fc)
             }
-            let vn = dy / td.ry;
-            let pinch = if vn < 0.0 {
-                clamp(1.0 - (-vn) * 0.62, 0.12, 1.0)
+            AnatomyId::Entity => {
+                self.shade_entity_sample(assets, x, y, s_idx, ap, pose, config, params, fc)
+            }
+        };
+        if s.is_body {
+            s.rgb[0] *= pose.exposure;
+            s.rgb[1] *= pose.exposure;
+            s.rgb[2] *= pose.exposure;
+            s.lum = luminance(s.rgb[0], s.rgb[1], s.rgb[2]);
+        }
+        s
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_context(
+        &mut self,
+        view: RenderView,
+        pose: &EyePose,
+        config: &EyeConfig,
+        params: &AnatomyParams,
+        is_pixel: bool,
+        step_x: f32,
+        step_y: f32,
+    ) -> FrameCtx {
+        let anatomy = config.anatomy;
+        let show_brow = params.brow_visible && params.brow_strength > 0.02;
+        match anatomy {
+            AnatomyId::Masculine => {
+                self.scale =
+                    (view.w / 4.28).min(view.h / if show_brow { 2.72 } else { 2.38 }) * view.zoom;
+                self.cx = view.w * 0.5 + pose.tremor_x * self.scale * 0.40;
+                self.cy = view.h * if show_brow { 0.54 } else { 0.505 }
+                    + pose.tremor_y * self.scale * 0.40
+                    + pose.breath * 2.0;
+            }
+            AnatomyId::Feminine => {
+                self.scale = (view.w / 3.72).min(view.h / 2.38) * view.zoom;
+                self.cx = view.w * 0.5
+                    + pose.tremor_x * self.scale * 0.45
+                    + (pose.time * 0.37).fsin() * 1.0;
+                self.cy = view.h * 0.5
+                    + self.scale * 0.08
+                    + pose.tremor_y * self.scale * 0.45
+                    + pose.breath * 1.6;
+            }
+            AnatomyId::Entity => {
+                self.scale = (view.w / 4.25).min(view.h / 2.68) * view.zoom;
+                self.cx = view.w * 0.5
+                    + pose.tremor_x * self.scale * 0.45
+                    + (pose.time * 0.37).fsin() * 2.4;
+                self.cy = view.h * 0.5 + pose.tremor_y * self.scale * 0.45 + pose.breath * 4.2;
+            }
+        }
+
+        let (sy, cy) = pose.yaw.fsin_cos();
+        let (sp, cp) = pose.pitch.fsin_cos();
+        let f = [sy * cp, sp, cy * cp];
+        let r_ax = [cy, 0.0, -sy];
+        let d_ax = [
+            f[1] * r_ax[2] - f[2] * r_ax[1],
+            f[2] * r_ax[0] - f[0] * r_ax[2],
+            f[0] * r_ax[1] - f[1] * r_ax[0],
+        ];
+        let light = normalize3(if anatomy == AnatomyId::Feminine {
+            [-0.52, -0.58, 0.78]
+        } else {
+            [-0.50, -0.58, 0.78]
+        });
+        let half = normalize3([light[0], light[1], light[2] + 1.0]);
+        let rim = normalize3([0.64, 0.56, 0.24]);
+
+        let rig = if anatomy == AnatomyId::Masculine {
+            Some(build_masculine_rig(params, pose))
+        } else {
+            None
+        };
+        let (iris_r, iris_oval, iris_y_off, iris_d, cornea_r, cornea_d) = match anatomy {
+            AnatomyId::Masculine => {
+                let r = rig.as_ref().unwrap();
+                (
+                    r.iris_r,
+                    r.iris_oval,
+                    r.iris_y_offset,
+                    IRIS_D,
+                    r.iris_r * 1.05,
+                    0.48,
+                )
+            }
+            AnatomyId::Feminine => {
+                let ir = IRIS_R_FEM * params.iris_size;
+                (ir, params.iris_oval, -0.032, IRIS_D_FEM, ir * 1.08, 0.54)
+            }
+            AnatomyId::Entity => {
+                let ir = IRIS_R_ENTITY * params.iris_size;
+                (ir, params.iris_oval, 0.0, IRIS_D, 0.64, 0.46)
+            }
+        };
+
+        let inv_scale = 1.0 / self.scale.max(1.0);
+        let wx = step_x * inv_scale;
+        let wy = step_y * inv_scale;
+        let aa = if is_pixel {
+            if config.pixel_smoothing {
+                wx.max(wy) * 1.05
             } else {
-                1.0 + vn * 0.12
-            };
-            let un = dx / (td.rx * pinch);
-            let d = h2(un, vn);
-            let edge = if is_pixel {
-                1.0 - sstep(1.0 - aa * 10.0, 1.0 + aa * 10.0, d)
-            } else if d < 1.05 {
-                1.0
-            } else {
-                0.0
-            };
-            if edge <= 0.01 {
-                continue;
+                0.001
             }
-            let a = edge * td.alpha;
-            let rim = sstep(0.68, 0.98, d);
-            let glass = [
-                out.rgb[0] * 0.88 + 42.0 + rim * 26.0,
-                out.rgb[1] * 0.92 + 54.0 + rim * 34.0,
-                out.rgb[2] * 0.98 + 72.0 + rim * 44.0,
+        } else {
+            0.004
+        };
+        let edge_band = (wx.max(wy) * 1.15).max(0.022);
+        let void_bg =
+            resolve_backdrop_rgb_custom(config.color_mode, config.backdrop, config.custom_bg);
+        let halo_bg = BACKDROPS[config.backdrop.min(BACKDROPS.len() - 1)].halo;
+        let skin = resolve_skin_palette(
+            config.skin,
+            config.skin_adjust,
+            config.lash_color,
+            config.use_custom_lash_color,
+        );
+        let lc = LASH_COLORS[config.lash_color.min(LASH_COLORS.len() - 1)];
+        let is_love_clean = (pose.profile.love_weight > 0.25 || pose.profile.heart_weight > 0.25)
+            && pose.profile.vein_flush < 0.08;
+
+        FrameCtx {
+            anatomy,
+            rig,
+            iris: IRISES[config.iris.min(IRISES.len() - 1)],
+            org: ORGANISMS[config.organism.min(ORGANISMS.len() - 1)],
+            skin,
+            lash_sheen: lc.sheen,
+            lash_core: if config.use_custom_lash_color {
+                lc.core
+            } else {
+                skin.lash
+            },
+            void_bg,
+            halo_bg,
+            f,
+            r_ax,
+            d_ax,
+            light,
+            half,
+            rim,
+            iris_r,
+            iris_oval,
+            iris_y_off,
+            iris_d,
+            cornea_r,
+            cornea_d,
+            reflections: config.reflections,
+            detail: config.detail,
+            is_pixel,
+            aa,
+            edge_band,
+            cell_world_y: wy,
+            is_love_clean,
+            view_w: view.w,
+            view_h: view.h,
+        }
+    }
+
+    /// Shades the entire frame into the internal pixel RGBA and/or ASCII cell buffers.
+    pub fn shade(
+        &mut self,
+        cols: usize,
+        rows: usize,
+        view: RenderView,
+        pose: &EyePose,
+        config: &EyeConfig,
+        assets: &AnatomyAssets,
+    ) {
+        let cols = cols.max(12);
+        let rows = rows.max(6);
+        let params = *config.active_params();
+        let is_pixel = config.render_mode.is_pixel();
+        self.last_is_pixel = is_pixel;
+
+        if is_pixel {
+            let is_hd = config.pixel_mode == PixelSubMode::Hd;
+            let (pw, mut ph, step_x, mut step_y, ox, oy) = if is_hd {
+                let hd_scale = clamp(config.pixel_hd_scale, 0.45, 1.0);
+                let target_px = clamp(view.cell_w * 0.36, 1.8, 4.8) / hd_scale;
+                let pw = clamp((view.w / target_px).floor(), 48.0, 520.0) as usize;
+                let ph = clamp((view.h / target_px).floor(), 28.0, 320.0) as usize;
+                (pw, ph, view.w / pw as f32, view.h / ph as f32, 0.0, 0.0)
+            } else {
+                let pw = cols;
+                let ph = rows * 2;
+                let sx = view.cell_w;
+                let sy = view.cell_h * 0.5;
+                (
+                    pw,
+                    ph,
+                    sx,
+                    sy,
+                    (view.w - pw as f32 * sx) * 0.5,
+                    (view.h - ph as f32 * sy) * 0.5,
+                )
+            };
+            if is_hd && (ph & 1) == 1 {
+                ph -= 1;
+                step_y = view.h / ph.max(2) as f32;
+            }
+            self.pix_ox = ox;
+            self.pix_oy = oy;
+            self.pix_step_x = step_x;
+            self.pix_step_y = step_y;
+            self.ox = ox;
+            self.oy = oy;
+            self.ensure_pixel(pw, ph);
+            self.ensure_cells(pw, ph / 2);
+            self.ensure_overlay(pw, ph);
+
+            let fc = self.build_context(view, pose, config, &params, true, step_x, step_y);
+            self.last_void_bg = [
+                clamp(fc.void_bg[0], 0.0, 255.0) as u8,
+                clamp(fc.void_bg[1], 0.0, 255.0) as u8,
+                clamp(fc.void_bg[2], 0.0, 255.0) as u8,
             ];
-            mix_rgb(&mut out.rgb, glass, a * 0.64);
-            mix_rgb(
-                &mut out.rgb,
-                [
-                    C_TEAR_SHADOW[0] + 24.0,
-                    C_TEAR_SHADOW[1] + 32.0,
-                    C_TEAR_SHADOW[2] + 44.0,
-                ],
-                rim * a * 0.28,
+            self.last_halo_bg = fc.halo_bg;
+            self.last_cell_h = view.cell_h;
+            self.rasterise(assets, pose, config, &params, &fc, ox, oy, step_x, step_y);
+
+            let inv_scale = 1.0 / self.scale.max(1.0);
+            for c in 0..pw {
+                let x = (ox + (c as f32 + 0.5) * step_x - self.cx) * inv_scale;
+                self.col_x[c] = x;
+                self.col_ap[c] = Self::aperture_eval(fc.anatomy, fc.rig.as_ref(), x, pose, &params);
+            }
+
+            let needs_grade =
+                (config.contrast - 1.0).abs() > 0.005 || (config.saturation - 1.0).abs() > 0.005;
+            let is_truecolor = config.color_mode == ColorModeId::TrueColor;
+            let has_halo = fc.halo_bg.is_some();
+            let do_dither = config.pixel_dither && !is_hd;
+            let human_opaque = fc.anatomy.is_human() && !has_halo;
+            let void_u8 = self.last_void_bg;
+            let smooth_aa = config.pixel_smoothing && is_hd;
+            let wx = step_x * inv_scale * 0.25;
+            let wy = step_y * inv_scale * 0.25;
+            self.pixel_cells_dirty = true;
+
+            for r in 0..ph {
+                let y = (oy + (r as f32 + 0.5) * step_y - self.cy) * inv_scale;
+                let row_off = r * pw;
+
+                for c in 0..pw {
+                    let i = row_off + c;
+                    let x = self.col_x[c];
+                    let ap = self.col_ap[c];
+                    let mut s = self.sample_point(assets, x, y, i, &ap, pose, config, &params, &fc);
+
+                    if smooth_aa && s.needs_aa && s.reg != CellRegion::Lash {
+                        let mut acc_r = s.rgb[0] * s.alpha;
+                        let mut acc_g = s.rgb[1] * s.alpha;
+                        let mut acc_b = s.rgb[2] * s.alpha;
+                        let mut acc_a = s.alpha;
+                        for (dx, dy) in [(-wx, -wy), (wx, -wy), (-wx, wy), (wx, wy)] {
+                            let sap = Self::aperture_eval(
+                                fc.anatomy,
+                                fc.rig.as_ref(),
+                                x + dx,
+                                pose,
+                                &params,
+                            );
+                            let sub = self.sample_point(
+                                assets,
+                                x + dx,
+                                y + dy,
+                                i,
+                                &sap,
+                                pose,
+                                config,
+                                &params,
+                                &fc,
+                            );
+                            acc_r += sub.rgb[0] * sub.alpha;
+                            acc_g += sub.rgb[1] * sub.alpha;
+                            acc_b += sub.rgb[2] * sub.alpha;
+                            acc_a += sub.alpha;
+                        }
+                        s.alpha = acc_a * 0.20;
+                        if acc_a > 0.001 {
+                            s.rgb = [acc_r / acc_a, acc_g / acc_a, acc_b / acc_a];
+                        }
+                    }
+
+                    // Pre-dither void check (fix from `180-frames-best-eye`): empty background never gets Bayer noise.
+                    let final_rgb = if s.alpha <= 0.004 && !s.is_body {
+                        if has_halo {
+                            let bg_base = self.backdrop_at(x, y, &fc);
+                            [bg_base[0] as u8, bg_base[1] as u8, bg_base[2] as u8]
+                        } else {
+                            void_u8
+                        }
+                    } else {
+                        if needs_grade {
+                            apply_color_grade(&mut s.rgb, 1.0, config.contrast, config.saturation);
+                        }
+                        let mapped = if is_truecolor {
+                            s.rgb
+                        } else {
+                            transform_color(
+                                s.rgb[0],
+                                s.rgb[1],
+                                s.rgb[2],
+                                config.color_mode,
+                                s.reg,
+                                c,
+                                r,
+                                false,
+                            )
+                            .0
+                        };
+                        let d = if do_dither {
+                            (bayer4(c, r) - 0.5) * 4.2
+                        } else {
+                            0.0
+                        };
+                        if s.is_body && human_opaque {
+                            [
+                                clamp(mapped[0] + d, 0.0, 255.0) as u8,
+                                clamp(mapped[1] + d, 0.0, 255.0) as u8,
+                                clamp(mapped[2] + d, 0.0, 255.0) as u8,
+                            ]
+                        } else {
+                            let bg_base = if has_halo {
+                                self.backdrop_at(x, y, &fc)
+                            } else {
+                                fc.void_bg
+                            };
+                            let ca = clamp(s.alpha, 0.0, 1.0);
+                            [
+                                clamp(lerp(bg_base[0], mapped[0], ca) + d, 0.0, 255.0) as u8,
+                                clamp(lerp(bg_base[1], mapped[1], ca) + d, 0.0, 255.0) as u8,
+                                clamp(lerp(bg_base[2], mapped[2], ca) + d, 0.0, 255.0) as u8,
+                            ]
+                        }
+                    };
+
+                    let p4 = i * 4;
+                    self.pix_rgba[p4] = final_rgb[0];
+                    self.pix_rgba[p4 + 1] = final_rgb[1];
+                    self.pix_rgba[p4 + 2] = final_rgb[2];
+                    self.pix_rgba[p4 + 3] = 255;
+                }
+            }
+        } else {
+            self.pixel_cells_dirty = false;
+            self.last_cell_h = view.cell_h;
+            // ASCII / Unicode engine
+            let ox = (view.w - cols as f32 * view.cell_w) * 0.5;
+            let oy = (view.h - rows as f32 * view.cell_h) * 0.5;
+            self.ox = ox;
+            self.oy = oy;
+            self.ensure_cells(cols, rows);
+            self.ensure_overlay(cols, rows);
+
+            if config.render_mode == RenderModeId::Custom {
+                let key = format!(
+                    "{}|{}|{}",
+                    config.custom_auto_sort as u8, config.custom_invert as u8, config.custom_glyphs
+                );
+                if self.custom_key != key {
+                    self.custom_ramp = Some(compile_custom_ramp(
+                        &config.custom_glyphs,
+                        config.custom_auto_sort,
+                        config.custom_invert,
+                    ));
+                    self.custom_key = key;
+                }
+            }
+
+            let fc =
+                self.build_context(view, pose, config, &params, false, view.cell_w, view.cell_h);
+            self.rasterise(
+                assets,
+                pose,
+                config,
+                &params,
+                &fc,
+                ox,
+                oy,
+                view.cell_w,
+                view.cell_h,
             );
-            let sp1 = gauss(h2((un + 0.34) / 0.34, (vn + 0.18) / 0.28), 1.0) * 1.15 * reflections;
-            let sp2 = gauss(h2((un - 0.18) / 0.56, (vn - 0.52) / 0.28), 1.0) * 0.78 * reflections;
-            let glint = clamp((sp1 + sp2) * a, 0.0, 0.98);
-            mix_rgb(&mut out.rgb, C_WHITE, glint);
-            out.is_body = true;
-            out.alpha = out.alpha.max(a);
-            if a > 0.28 {
-                out.reg = CellRegion::Tear;
-                out.lum = clamp(0.42 + glint * 0.65, 0.0, 1.0);
-                out.bg_factor = 0.28;
-                out.fg_boost = 1.25;
+
+            let inv_scale = 1.0 / self.scale.max(1.0);
+            for c in 0..cols {
+                let x = (ox + (c as f32 + 0.5) * view.cell_w - self.cx) * inv_scale;
+                self.col_x[c] = x;
+                self.col_ap[c] = Self::aperture_eval(fc.anatomy, fc.rig.as_ref(), x, pose, &params);
+            }
+
+            let needs_grade =
+                (config.contrast - 1.0).abs() > 0.005 || (config.saturation - 1.0).abs() > 0.005;
+            let is_fc_ascii = config.render_mode == RenderModeId::FullColorAscii;
+            let fill = config.cell_fill;
+
+            for r in 0..rows {
+                let y = (oy + (r as f32 + 0.5) * view.cell_h - self.cy) * inv_scale;
+                let row_off = r * cols;
+                for c in 0..cols {
+                    let i = row_off + c;
+                    let x = self.col_x[c];
+                    let ap = self.col_ap[c];
+                    let mut s = self.sample_point(assets, x, y, i, &ap, pose, config, &params, &fc);
+
+                    if needs_grade && s.is_body {
+                        apply_color_grade(&mut s.rgb, 1.0, config.contrast, config.saturation);
+                        s.lum = luminance(s.rgb[0], s.rgb[1], s.rgb[2]);
+                    }
+
+                    let h = hash2(c as i32, r as i32);
+                    let glyph = pick_glyph(
+                        config.render_mode,
+                        s.reg,
+                        s.lum,
+                        s.edge_mag,
+                        s.dir_x,
+                        s.dir_y,
+                        s.norm_x,
+                        s.norm_y,
+                        c,
+                        r,
+                        h,
+                        s.contrast,
+                        self.custom_ramp.as_ref(),
+                        config.custom_contours,
+                    );
+                    self.chars[i] = glyph as u32;
+
+                    let bg_base = self.backdrop_at(x, y, &fc);
+                    let is_dark_lash = matches!(s.reg, CellRegion::Lash | CellRegion::LashLine);
+                    let (mut fg_src, bg_mix) = if is_fc_ascii {
+                        if s.reg == CellRegion::Pupil {
+                            (
+                                [
+                                    s.rgb[0] * 1.35 + 6.0,
+                                    s.rgb[1] * 1.35 + 6.0,
+                                    s.rgb[2] * 1.35 + 8.0,
+                                ],
+                                0.92,
+                            )
+                        } else if is_dark_lash {
+                            let fr = [
+                                lerp(fc.lash_core[0], fc.lash_sheen[0], 0.35),
+                                lerp(fc.lash_core[1], fc.lash_sheen[1], 0.35),
+                                lerp(fc.lash_core[2], fc.lash_sheen[2], 0.35),
+                            ];
+                            (fr, clamp(s.alpha * 0.78, 0.0, 0.88))
+                        } else if matches!(
+                            s.reg,
+                            CellRegion::Catchlight
+                                | CellRegion::Tear
+                                | CellRegion::Meniscus
+                                | CellRegion::HeartPupil
+                        ) {
+                            (
+                                [
+                                    s.rgb[0] * 1.2 + 20.0,
+                                    s.rgb[1] * 1.2 + 20.0,
+                                    s.rgb[2] * 1.2 + 20.0,
+                                ],
+                                clamp(s.alpha * 0.76, 0.0, 0.92),
+                            )
+                        } else if matches!(
+                            s.reg,
+                            CellRegion::Iris
+                                | CellRegion::Collarette
+                                | CellRegion::Fleck
+                                | CellRegion::HeartRim
+                        ) {
+                            (
+                                [
+                                    s.rgb[0] * 1.24 + 10.0,
+                                    s.rgb[1] * 1.24 + 10.0,
+                                    s.rgb[2] * 1.24 + 10.0,
+                                ],
+                                clamp(s.alpha * 0.80, 0.0, 0.92),
+                            )
+                        } else if matches!(
+                            s.reg,
+                            CellRegion::Filament | CellRegion::Cilia | CellRegion::Spore
+                        ) {
+                            (
+                                [
+                                    s.rgb[0] * 1.25 + 10.0,
+                                    s.rgb[1] * 1.25 + 10.0,
+                                    s.rgb[2] * 1.25 + 10.0,
+                                ],
+                                0.0,
+                            )
+                        } else {
+                            (
+                                [
+                                    s.rgb[0] * 0.92 + 6.0,
+                                    s.rgb[1] * 0.92 + 6.0,
+                                    s.rgb[2] * 0.92 + 6.0,
+                                ],
+                                clamp(s.alpha * 0.82, 0.0, 0.90),
+                            )
+                        }
+                    } else {
+                        let fg_scale = match fill {
+                            CellFillMode::Void => s.fg_boost * 1.22,
+                            CellFillMode::Veil => s.fg_boost * 1.16,
+                            CellFillMode::Solid => {
+                                if matches!(
+                                    s.reg,
+                                    CellRegion::Sclera
+                                        | CellRegion::Mantle
+                                        | CellRegion::Lid
+                                        | CellRegion::Skin
+                                ) {
+                                    0.80
+                                } else {
+                                    1.28
+                                }
+                            }
+                        };
+                        let fg_add = match fill {
+                            CellFillMode::Void => 12.0,
+                            CellFillMode::Veil => 8.0,
+                            CellFillMode::Solid => 6.0,
+                        };
+                        let bm = match fill {
+                            CellFillMode::Void => 0.0,
+                            CellFillMode::Veil => s.bg_factor,
+                            CellFillMode::Solid => clamp(s.bg_factor * 2.55, 0.0, 0.90),
+                        };
+                        if is_dark_lash {
+                            let fr = [
+                                lerp(fc.lash_core[0], fc.lash_sheen[0], 0.52),
+                                lerp(fc.lash_core[1], fc.lash_sheen[1], 0.52),
+                                lerp(fc.lash_core[2], fc.lash_sheen[2], 0.52),
+                            ];
+                            (
+                                fr,
+                                if fill == CellFillMode::Void {
+                                    0.0
+                                } else {
+                                    bm * 0.5
+                                },
+                            )
+                        } else {
+                            (
+                                [
+                                    s.rgb[0] * fg_scale + fg_add,
+                                    s.rgb[1] * fg_scale + fg_add,
+                                    s.rgb[2] * fg_scale + fg_add,
+                                ],
+                                bm,
+                            )
+                        }
+                    };
+
+                    if glyph == ' ' && bg_mix < 0.02 {
+                        self.has_bg[i] = 0;
+                        self.bg_rgba[i * 4 + 3] = 0;
+                        continue;
+                    }
+
+                    // Keep vivid heart pupil readable in ASCII even over low-fill backgrounds
+                    if matches!(s.reg, CellRegion::HeartPupil | CellRegion::HeartRim) {
+                        fg_src[0] = (fg_src[0] * 1.18 + 18.0).min(255.0);
+                        fg_src[1] = (fg_src[1] * 1.10 + 10.0).min(255.0);
+                        fg_src[2] = (fg_src[2] * 1.14 + 14.0).min(255.0);
+                    }
+
+                    let (tfg, _) = transform_color(
+                        fg_src[0],
+                        fg_src[1],
+                        fg_src[2],
+                        config.color_mode,
+                        s.reg,
+                        c,
+                        r,
+                        false,
+                    );
+                    let o3 = i * 3;
+                    self.fg[o3] = clamp(tfg[0], 0.0, 255.0) as u8;
+                    self.fg[o3 + 1] = clamp(tfg[1], 0.0, 255.0) as u8;
+                    self.fg[o3 + 2] = clamp(tfg[2], 0.0, 255.0) as u8;
+
+                    if bg_mix > 0.02 && s.is_body {
+                        let br = lerp(bg_base[0], s.rgb[0], clamp(bg_mix, 0.0, 0.94));
+                        let bg = lerp(bg_base[1], s.rgb[1], clamp(bg_mix, 0.0, 0.94));
+                        let bb = lerp(bg_base[2], s.rgb[2], clamp(bg_mix, 0.0, 0.94));
+                        let (tbg, _) =
+                            transform_color(br, bg, bb, config.color_mode, s.reg, c, r, true);
+                        let br8 = clamp(tbg[0], 0.0, 255.0) as u8;
+                        let bg8 = clamp(tbg[1], 0.0, 255.0) as u8;
+                        let bb8 = clamp(tbg[2], 0.0, 255.0) as u8;
+                        self.bg[o3] = br8;
+                        self.bg[o3 + 1] = bg8;
+                        self.bg[o3 + 2] = bb8;
+                        let o4 = i * 4;
+                        self.bg_rgba[o4] = br8;
+                        self.bg_rgba[o4 + 1] = bg8;
+                        self.bg_rgba[o4 + 2] = bb8;
+                        self.bg_rgba[o4 + 3] = 255;
+                        self.has_bg[i] = 1;
+                    } else {
+                        self.has_bg[i] = 0;
+                        self.bg_rgba[i * 4 + 3] = 0;
+                    }
+                }
             }
         }
     }
 
-    /// Exports the last shaded frame as plain UTF-8 text (ASCII glyphs or half-blocks `▀`/`▄`).
-    #[inline(always)]
-    fn halo_bg(x: f32, y: f32, void_bg: Rgb) -> Rgb {
-        let hx = x * 0.42;
-        let hy = y * 0.62;
-        let h2v = hx * hx + hy * hy;
-        if h2v >= 1.35 * 1.35 {
-            return void_bg;
-        }
-        let hk = pow_unit(1.0 - sstep(0.0, 1.35, h2v.sqrt()), 1.8) * 0.65;
-        [
-            lerp(void_bg[0], 42.0, hk),
-            lerp(void_bg[1], 48.0, hk),
-            lerp(void_bg[2], 64.0, hk),
-        ]
-    }
-
-    /// Lazily packs half-block `▀` / `▄` ANSI cells from the last rendered Pixel RGBA buffer.
-    /// Checking `pixel_reg == 0` BEFORE any color match preserves the `180-frames-best-eye` fix
-    /// preventing dither speckles on empty void cells.
-    pub fn ensure_halfblock_packed(&mut self) {
-        if !self.halfblock_dirty {
+    /// Lazily mirrors `pix_rgba` into half-block (`▀`) cell buffers only when ANSI diff/export is requested.
+    pub fn sync_pixel_cells(&mut self) {
+        if !self.last_is_pixel || !self.pixel_cells_dirty {
             return;
         }
-        self.halfblock_dirty = false;
-        let cols = self.cols;
-        let rows = self.rows;
-        if self.pix_w != cols || self.pix_h != rows * 2 || self.rgba.len() < cols * rows * 2 * 4 {
-            return;
-        }
-        for row in 0..rows {
-            let top_off = row * 2 * cols;
-            let bot_off = (row * 2 + 1) * cols;
-            let cell_off = row * cols;
-            for c in 0..cols {
-                let ti = (top_off + c) * 4;
-                let bi = (bot_off + c) * 4;
+        let pw = self.pix_w;
+        let rows = self.pix_h / 2;
+        self.ensure_cells(pw, rows);
+        for r in 0..rows {
+            let top_row = (r * 2) * pw * 4;
+            let bot_row = (r * 2 + 1) * pw * 4;
+            let cell_off = r * pw;
+            for c in 0..pw {
                 let ci = cell_off + c;
                 let co = ci * 3;
-                let (tr, tg, tb) = (self.rgba[ti], self.rgba[ti + 1], self.rgba[ti + 2]);
-                let (br, bgc, bb) = (self.rgba[bi], self.rgba[bi + 1], self.rgba[bi + 2]);
-                let top_reg = self.pixel_reg[top_off + c];
-                let bot_reg = self.pixel_reg[bot_off + c];
-                self.region[ci] = top_reg;
-                let top_v = top_reg == 0 && !self.last_has_halo;
-                let bot_v = bot_reg == 0 && !self.last_has_halo;
-                if top_v && bot_v {
-                    self.chars[ci] = b' ' as u32;
-                    self.has_bg[ci] = 0;
-                    continue;
-                } else if top_v {
-                    self.chars[ci] = '▄' as u32;
-                    self.has_bg[ci] = 0;
-                    self.fg[co] = br;
-                    self.fg[co + 1] = bgc;
-                    self.fg[co + 2] = bb;
-                    continue;
-                } else if (tr as i32 - br as i32).abs()
-                    + (tg as i32 - bgc as i32).abs()
-                    + (tb as i32 - bb as i32).abs()
-                    <= 4
-                {
-                    self.chars[ci] = b' ' as u32;
-                    self.has_bg[ci] = 1;
-                    self.bg[co] = tr;
-                    self.bg[co + 1] = tg;
-                    self.bg[co + 2] = tb;
-                    continue;
-                } else {
-                    self.chars[ci] = '▀' as u32;
-                    self.has_bg[ci] = 1;
-                }
-                self.fg[co] = tr;
-                self.fg[co + 1] = tg;
-                self.fg[co + 2] = tb;
-                self.bg[co] = br;
-                self.bg[co + 1] = bgc;
-                self.bg[co + 2] = bb;
+                let tp = top_row + c * 4;
+                let bp = bot_row + c * 4;
+                self.chars[ci] = '▀' as u32;
+                self.has_bg[ci] = 1;
+                self.fg[co] = self.pix_rgba[tp];
+                self.fg[co + 1] = self.pix_rgba[tp + 1];
+                self.fg[co + 2] = self.pix_rgba[tp + 2];
+                self.bg[co] = self.pix_rgba[bp];
+                self.bg[co + 1] = self.pix_rgba[bp + 1];
+                self.bg[co + 2] = self.pix_rgba[bp + 2];
             }
         }
+        self.pixel_cells_dirty = false;
     }
 
-    /// Software-composites the shaded ASCII cell grid into `self.rgba` using the uploaded
-    /// monospace alpha `GlyphAtlas` (ported from `180-frames-best-eye`).
-    /// Returns the number of missing glyphs (`usize::MAX` if atlas is not initialized).
+    /// Software ASCII glyph-atlas → packed RGBA (`0xFF_BB_GG_RR`) compositor (merged from `180-frames-best-eye`).
+    /// Eliminates thousands of per-frame Canvas2D `fillText()` calls with a single `putImageData` blit.
+    /// Returns the number of cells whose glyph was missing from the atlas (`0` = complete hit).
     pub fn composite_ascii(&mut self, config: &EyeConfig) -> usize {
         let gw = self.atlas.cell_w;
         let gh = self.atlas.cell_h;
-        if gw == 0 || gh == 0 || self.cols == 0 || self.rows == 0 || self.atlas.count == 0 {
+        if gw == 0 || gh == 0 || self.cols == 0 || self.rows == 0 {
             return usize::MAX;
         }
         let cols = self.cols;
         let rows = self.rows;
         let out_w = cols * gw;
         let out_h = rows * gh;
-        self.rgba_w = out_w;
-        self.rgba_h = out_h;
-        let needed = out_w * out_h * 4;
-        if self.rgba.len() != needed {
-            self.rgba.resize(needed, 255);
+        self.atlas_w = out_w;
+        self.atlas_h = out_h;
+        let total = out_w * out_h;
+        if self.atlas_rgba.len() != total {
+            self.atlas_rgba.resize(total, 0xFF00_0000);
         }
 
-        let void_bg = [
-            self.last_void_bg[0] as f32,
-            self.last_void_bg[1] as f32,
-            self.last_void_bg[2] as f32,
-        ];
-        let v_px = [self.last_void_bg[0], self.last_void_bg[1], self.last_void_bg[2], 255];
-        let has_halo = self.last_has_halo;
-        let fill_mode = if matches!(config.render_mode, RenderModeId::FullColorAscii) {
-            CellFillMode::Solid
-        } else {
-            config.cell_fill
-        };
-        let show_bg = !matches!(fill_mode, CellFillMode::Void);
+        let void_rgb =
+            resolve_backdrop_rgb_custom(config.color_mode, config.backdrop, config.custom_bg);
+        let vr = clamp(void_rgb[0], 0.0, 255.0) as u32;
+        let vg = clamp(void_rgb[1], 0.0, 255.0) as u32;
+        let vb = clamp(void_rgb[2], 0.0, 255.0) as u32;
+        let halo_bg = BACKDROPS[config.backdrop.min(BACKDROPS.len() - 1)].halo;
+        let show_bg = config.render_mode == RenderModeId::FullColorAscii
+            || config.cell_fill != CellFillMode::Void;
         let glyph_stride = gw * gh;
-        let row_stride_bytes = out_w * 4;
         let inv_scale = 1.0 / self.scale.max(8.0);
         let mut misses = 0usize;
 
@@ -3970,81 +4173,72 @@ impl EyeRenderer {
                 let co = ci * 3;
                 let cp = self.chars[ci];
                 let (br, bgc, bb) = if show_bg && self.has_bg[ci] != 0 {
-                    (self.bg[co], self.bg[co + 1], self.bg[co + 2])
-                } else if has_halo {
-                    let hb = Self::halo_bg(self.col_x[c], wy, void_bg);
-                    (hb[0] as u8, hb[1] as u8, hb[2] as u8)
+                    (self.bg[co] as u32, self.bg[co + 1] as u32, self.bg[co + 2] as u32)
+                } else if let Some(hcol) = halo_bg {
+                    let wx = self.col_x[c];
+                    let d = h2(wx * 0.42, wy * 0.62);
+                    let h = if d >= 1.0 {
+                        0.0
+                    } else {
+                        (1.0 - sstep(0.04, 1.0, d)).fpow(1.6) * 0.85
+                    };
+                    (
+                        clamp(lerp(void_rgb[0], hcol[0], h), 0.0, 255.0) as u32,
+                        clamp(lerp(void_rgb[1], hcol[1], h), 0.0, 255.0) as u32,
+                        clamp(lerp(void_rgb[2], hcol[2], h), 0.0, 255.0) as u32,
+                    )
                 } else {
-                    (v_px[0], v_px[1], v_px[2])
+                    (vr, vg, vb)
                 };
+                let bg_px = 0xFF00_0000 | (bb << 16) | (bgc << 8) | br;
+                let px_base = c * gw;
 
-                let px_base = c * gw * 4;
                 if cp == b' ' as u32 {
                     for gy in 0..gh {
-                        let dst0 = (py_base + gy) * row_stride_bytes + px_base;
-                        let slice = &mut self.rgba[dst0..dst0 + gw * 4];
-                        for chunk in slice.chunks_exact_mut(4) {
-                            chunk[0] = br;
-                            chunk[1] = bgc;
-                            chunk[2] = bb;
-                            chunk[3] = 255;
-                        }
+                        let start = (py_base + gy) * out_w + px_base;
+                        self.atlas_rgba[start..start + gw].fill(bg_px);
                     }
                     continue;
                 }
 
-                let slot = match self.atlas.lookup(cp) {
-                    Some(s) => s,
-                    None => {
-                        misses += 1;
-                        for gy in 0..gh {
-                            let dst0 = (py_base + gy) * row_stride_bytes + px_base;
-                            let slice = &mut self.rgba[dst0..dst0 + gw * 4];
-                            for chunk in slice.chunks_exact_mut(4) {
-                                chunk[0] = br;
-                                chunk[1] = bgc;
-                                chunk[2] = bb;
-                                chunk[3] = 255;
-                            }
-                        }
-                        continue;
+                let Some(slot) = self.atlas.lookup(cp) else {
+                    misses += 1;
+                    for gy in 0..gh {
+                        let start = (py_base + gy) * out_w + px_base;
+                        self.atlas_rgba[start..start + gw].fill(bg_px);
                     }
+                    continue;
                 };
 
-                let fr = self.fg[co];
-                let fgc = self.fg[co + 1];
-                let fb = self.fg[co + 2];
+                let fr = self.fg[co] as i32;
+                let fg_c = self.fg[co + 1] as i32;
+                let fb = self.fg[co + 2] as i32;
+                let fg_px = 0xFF00_0000 | ((fb as u32) << 16) | ((fg_c as u32) << 8) | (fr as u32);
                 let br_i = br as i32;
                 let bg_i = bgc as i32;
                 let bb_i = bb as i32;
-                let dr = fr as i32 - br_i;
-                let dg = fgc as i32 - bg_i;
-                let db = fb as i32 - bb_i;
+                let dr = fr - br_i;
+                let dg = fg_c - bg_i;
+                let db = fb - bb_i;
                 let mask_base = slot * glyph_stride;
 
                 for gy in 0..gh {
-                    let dst0 = (py_base + gy) * row_stride_bytes + px_base;
-                    let src0 = mask_base + gy * gw;
-                    let slice = &mut self.rgba[dst0..dst0 + gw * 4];
-                    let mask = &self.atlas.alpha[src0..src0 + gw];
-                    for (chunk, &a_u8) in slice.chunks_exact_mut(4).zip(mask.iter()) {
-                        if a_u8 == 0 {
-                            chunk[0] = br;
-                            chunk[1] = bgc;
-                            chunk[2] = bb;
-                            chunk[3] = 255;
-                        } else if a_u8 == 255 {
-                            chunk[0] = fr;
-                            chunk[1] = fgc;
-                            chunk[2] = fb;
-                            chunk[3] = 255;
+                    let dst_start = (py_base + gy) * out_w + px_base;
+                    let src_start = mask_base + gy * gw;
+                    let dst_row = &mut self.atlas_rgba[dst_start..dst_start + gw];
+                    let src_row = &self.atlas.alpha[src_start..src_start + gw];
+                    for gx in 0..gw {
+                        let a = src_row[gx] as i32;
+                        dst_row[gx] = if a == 0 {
+                            bg_px
+                        } else if a == 255 {
+                            fg_px
                         } else {
-                            let a = a_u8 as i32;
-                            chunk[0] = (br_i + ((dr * a) >> 8)) as u8;
-                            chunk[1] = (bg_i + ((dg * a) >> 8)) as u8;
-                            chunk[2] = (bb_i + ((db * a) >> 8)) as u8;
-                            chunk[3] = 255;
-                        }
+                            let rr = (br_i + ((dr * a) >> 8)) as u32;
+                            let gg = (bg_i + ((dg * a) >> 8)) as u32;
+                            let bb2 = (bb_i + ((db * a) >> 8)) as u32;
+                            0xFF00_0000 | (bb2 << 16) | (gg << 8) | rr
+                        };
                     }
                 }
             }
@@ -4052,235 +4246,202 @@ impl EyeRenderer {
         misses
     }
 
+    /// Exports plain UTF-8 text (luminance-mapped in Pixel mode).
     pub fn to_text(&self) -> String {
-        let mut out = String::with_capacity((self.cols + 1) * self.rows);
+        let mut out = String::with_capacity(self.rows * (self.cols + 1));
+        let ramp = b" .,:;-~=+*ox#%&@$";
         for r in 0..self.rows {
-            if r > 0 {
-                out.push('\n');
-            }
             let off = r * self.cols;
             for c in 0..self.cols {
-                out.push(char::from_u32(self.chars[off + c]).unwrap_or(' '));
+                let i = off + c;
+                if self.last_is_pixel {
+                    let tp = ((r * 2) * self.pix_w + c) * 4;
+                    let bp = ((r * 2 + 1) * self.pix_w + c) * 4;
+                    let lum = (0.299 * (self.pix_rgba[tp] as f32 + self.pix_rgba[bp] as f32)
+                        + 0.587 * (self.pix_rgba[tp + 1] as f32 + self.pix_rgba[bp + 1] as f32)
+                        + 0.114 * (self.pix_rgba[tp + 2] as f32 + self.pix_rgba[bp + 2] as f32))
+                        * (0.5 / 255.0);
+                    let idx = (clamp(lum, 0.0, 0.999) * ramp.len() as f32) as usize;
+                    out.push(ramp[idx] as char);
+                } else {
+                    out.push(char::from_u32(self.chars[i]).unwrap_or(' '));
+                }
+            }
+            if r + 1 < self.rows {
+                out.push('\n');
             }
         }
         out
     }
 
-    /// Exports the last shaded frame with full ANSI escape codes (24-bit TrueColor, 256, or 16).
-    pub fn to_ansi(&self, mode: ColorModeId) -> String {
-        let mut out = String::with_capacity(self.cols * self.rows * 12);
-        let mut code_buf = String::with_capacity(48);
-        let mut last_code = String::with_capacity(48);
-        for r in 0..self.rows {
-            if r > 0 {
-                out.push('\n');
+    fn write_ansi_color(out: &mut String, r: u8, g: u8, b: u8, is_bg: bool, mode: ColorModeId) {
+        match mode {
+            ColorModeId::Ansi16 => {
+                let (_, idx) = crate::palettes::quantize_16(r as f32, g as f32, b as f32);
+                let code = if is_bg {
+                    if idx < 8 {
+                        40 + idx
+                    } else {
+                        100 + idx - 8
+                    }
+                } else if idx < 8 {
+                    30 + idx
+                } else {
+                    90 + idx - 8
+                };
+                let _ = write!(out, "\x1b[{code}m");
             }
-            last_code.clear();
+            ColorModeId::Ansi256 => {
+                let (_, idx) = crate::palettes::quantize_256(r as f32, g as f32, b as f32);
+                let _ = write!(out, "\x1b[{};5;{idx}m", if is_bg { 48 } else { 38 });
+            }
+            _ => {
+                let _ = write!(out, "\x1b[{};2;{r};{g};{b}m", if is_bg { 48 } else { 38 });
+            }
+        }
+    }
+
+    /// Exports full ANSI terminal escape sequence (including 24-bit half-block `▀` in Pixel mode).
+    pub fn to_ansi(&self, mode: ColorModeId) -> String {
+        let mut out = String::with_capacity(self.rows * self.cols * 14);
+        let pix = self.last_is_pixel && self.pixel_cells_dirty;
+        for r in 0..self.rows {
+            let off = r * self.cols;
+            let mut last_fg: i32 = -1;
+            let mut last_bg: i32 = -2;
             for c in 0..self.cols {
-                let i = r * self.cols + c;
-                let ch = char::from_u32(self.chars[i]).unwrap_or(' ');
-                if ch == ' ' && self.has_bg[i] == 0 {
-                    if !last_code.is_empty() {
-                        out.push_str("\x1b[0m");
-                        last_code.clear();
+                let (ch, hb, fr, fg, fb, br, bg, bb) = if pix {
+                    let tp = ((r * 2) * self.pix_w + c) * 4;
+                    let bp = ((r * 2 + 1) * self.pix_w + c) * 4;
+                    (
+                        '▀',
+                        true,
+                        self.pix_rgba[tp],
+                        self.pix_rgba[tp + 1],
+                        self.pix_rgba[tp + 2],
+                        self.pix_rgba[bp],
+                        self.pix_rgba[bp + 1],
+                        self.pix_rgba[bp + 2],
+                    )
+                } else {
+                    let i = off + c;
+                    let o = i * 3;
+                    (
+                        char::from_u32(self.chars[i]).unwrap_or(' '),
+                        self.has_bg[i] != 0,
+                        self.fg[o],
+                        self.fg[o + 1],
+                        self.fg[o + 2],
+                        self.bg[o],
+                        self.bg[o + 1],
+                        self.bg[o + 2],
+                    )
+                };
+                if ch == ' ' && !hb {
+                    if last_bg != -1 {
+                        out.push_str("\x1b[49m");
+                        last_bg = -1;
                     }
                     out.push(' ');
                     continue;
                 }
-                let o = i * 3;
-                let reg = CellRegion::from_u8(self.region[i]);
-                let (fg_m, fi) = transform_color(
-                    self.fg[o] as f32,
-                    self.fg[o + 1] as f32,
-                    self.fg[o + 2] as f32,
-                    mode,
-                    reg,
-                    c,
-                    r,
-                    false,
-                );
-                code_buf.clear();
-                if self.has_bg[i] != 0 {
-                    let (bg_m, bi) = transform_color(
-                        self.bg[o] as f32,
-                        self.bg[o + 1] as f32,
-                        self.bg[o + 2] as f32,
-                        mode,
-                        reg,
-                        c,
-                        r,
-                        true,
-                    );
-                    write_ansi_code(&mut code_buf, bg_m, bi, true, mode);
-                } else {
-                    code_buf.push_str("\x1b[49m");
+                if hb {
+                    let bk = ((br as i32) << 16) | ((bg as i32) << 8) | bb as i32;
+                    if bk != last_bg {
+                        Self::write_ansi_color(&mut out, br, bg, bb, true, mode);
+                        last_bg = bk;
+                    }
+                } else if last_bg != -1 {
+                    out.push_str("\x1b[49m");
+                    last_bg = -1;
                 }
-                write_ansi_code(&mut code_buf, fg_m, fi, false, mode);
-                if code_buf != last_code {
-                    out.push_str(&code_buf);
-                    last_code.clear();
-                    last_code.push_str(&code_buf);
+                if ch != ' ' {
+                    let fk = ((fr as i32) << 16) | ((fg as i32) << 8) | fb as i32;
+                    if fk != last_fg {
+                        Self::write_ansi_color(&mut out, fr, fg, fb, false, mode);
+                        last_fg = fk;
+                    }
                 }
                 out.push(ch);
             }
             out.push_str("\x1b[0m");
+            if r + 1 < self.rows {
+                out.push('\n');
+            }
         }
         out
     }
-}
 
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn stamp_thin(
-    cov: &mut [f32],
-    dx_b: &mut [f32],
-    dy_b: &mut [f32],
-    kind_b: &mut [u8],
-    ow: usize,
-    oh: usize,
-    cx: f32,
-    cy: f32,
-    ox: f32,
-    oy: f32,
-    scale: f32,
-    inv_sx: f32,
-    inv_sy: f32,
-    x: f32,
-    y: f32,
-    a: f32,
-    dx: f32,
-    dy: f32,
-    kind: u8,
-) {
-    let c = ((cx + x * scale - ox) * inv_sx - 0.5).round() as isize;
-    let r = ((cy + y * scale - oy) * inv_sy - 0.5).round() as isize;
-    if c < 0 || r < 0 || (c as usize) >= ow || (r as usize) >= oh {
-        return;
-    }
-    let idx = r as usize * ow + c as usize;
-    if a > cov[idx] {
-        cov[idx] = a;
-        dx_b[idx] = dx * 30.0;
-        dy_b[idx] = dy * 30.0;
-        kind_b[idx] = kind;
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn stamp_soft_lash_v2(
-    cov: &mut [f32],
-    dx_b: &mut [f32],
-    dy_b: &mut [f32],
-    kind_b: &mut [u8],
-    ow: usize,
-    oh: usize,
-    cx: f32,
-    cy: f32,
-    ox: f32,
-    oy: f32,
-    scale: f32,
-    inv_sx: f32,
-    inv_sy: f32,
-    aspect: f32,
-    x: f32,
-    y: f32,
-    a: f32,
-    dx: f32,
-    dy: f32,
-    radius_px: f32,
-) {
-    let fcol = (cx + x * scale - ox) * inv_sx - 0.5;
-    let frow = (cy + y * scale - oy) * inv_sy - 0.5;
-    let rad = ((radius_px + 0.65).ceil() as isize).min(3);
-    let c_min = (fcol.floor() as isize - rad).max(0) as usize;
-    let c_max = (fcol.ceil() as isize + rad).min(ow as isize - 1) as usize;
-    let r_min = (frow.floor() as isize - rad).max(0) as usize;
-    let r_max = (frow.ceil() as isize + rad).min(oh as isize - 1) as usize;
-    let inner = (radius_px - 0.55).max(0.05);
-    let outer = radius_px + 0.72;
-    for r in r_min..=r_max {
-        let dy_p = r as f32 - frow;
-        let row_off = r * ow;
-        for c in c_min..=c_max {
-            let dx_p = (c as f32 - fcol) * aspect;
-            let dist = (dx_p * dx_p + dy_p * dy_p).sqrt();
-            let val = a * (1.0 - sstep(inner, outer, dist));
-            if val <= 0.04 {
-                continue;
-            }
-            let idx = row_off + c;
-            if val > cov[idx] {
-                cov[idx] = val;
-                dx_b[idx] = dx * 30.0;
-                dy_b[idx] = dy * 30.0;
-                kind_b[idx] = 3;
+    /// Exports only cells that changed since the previous `to_diff_ansi` call (for flicker-free CLI).
+    pub fn to_diff_ansi(&mut self, mode: ColorModeId) -> String {
+        self.sync_pixel_cells();
+        if self.prev_cols != self.cols || self.prev_rows != self.rows {
+            self.prev_cols = self.cols;
+            self.prev_rows = self.rows;
+            self.prev_chars = self.chars.clone();
+            self.prev_fg = self.fg.clone();
+            self.prev_bg = self.bg.clone();
+            self.prev_has_bg = self.has_bg.clone();
+            let mut full = String::from("\x1b[H");
+            full.push_str(&self.to_ansi(mode));
+            return full;
+        }
+        let mut out = String::new();
+        for r in 0..self.rows {
+            let off = r * self.cols;
+            let mut cursor_col: isize = -2;
+            for c in 0..self.cols {
+                let i = off + c;
+                let o = i * 3;
+                let changed = self.chars[i] != self.prev_chars[i]
+                    || self.has_bg[i] != self.prev_has_bg[i]
+                    || self.fg[o] != self.prev_fg[o]
+                    || self.fg[o + 1] != self.prev_fg[o + 1]
+                    || self.fg[o + 2] != self.prev_fg[o + 2]
+                    || (self.has_bg[i] != 0
+                        && (self.bg[o] != self.prev_bg[o]
+                            || self.bg[o + 1] != self.prev_bg[o + 1]
+                            || self.bg[o + 2] != self.prev_bg[o + 2]));
+                if !changed {
+                    continue;
+                }
+                self.prev_chars[i] = self.chars[i];
+                self.prev_has_bg[i] = self.has_bg[i];
+                self.prev_fg[o..o + 3].copy_from_slice(&self.fg[o..o + 3]);
+                self.prev_bg[o..o + 3].copy_from_slice(&self.bg[o..o + 3]);
+                if cursor_col != c as isize {
+                    let _ = write!(out, "\x1b[{};{}H", r + 1, c + 1);
+                }
+                let ch = char::from_u32(self.chars[i]).unwrap_or(' ');
+                if self.has_bg[i] != 0 {
+                    Self::write_ansi_color(
+                        &mut out,
+                        self.bg[o],
+                        self.bg[o + 1],
+                        self.bg[o + 2],
+                        true,
+                        mode,
+                    );
+                } else {
+                    out.push_str("\x1b[49m");
+                }
+                if ch != ' ' {
+                    Self::write_ansi_color(
+                        &mut out,
+                        self.fg[o],
+                        self.fg[o + 1],
+                        self.fg[o + 2],
+                        false,
+                        mode,
+                    );
+                }
+                out.push(ch);
+                cursor_col = c as isize + 1;
             }
         }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn stamp_strand_aa_v3(
-    cov: &mut [f32],
-    dx_b: &mut [f32],
-    dy_b: &mut [f32],
-    kind_b: &mut [u8],
-    ow: usize,
-    oh: usize,
-    cx: f32,
-    cy: f32,
-    ox: f32,
-    oy: f32,
-    scale: f32,
-    inv_sx: f32,
-    inv_sy: f32,
-    x: f32,
-    y: f32,
-    half_w: f32,
-    a: f32,
-    dx: f32,
-    dy: f32,
-    kind: u8,
-    is_pixel: bool,
-) {
-    if !is_pixel {
-        stamp_thin(
-            cov, dx_b, dy_b, kind_b, ow, oh, cx, cy, ox, oy, scale, inv_sx, inv_sy, x, y, a, dx,
-            dy, kind,
-        );
-        return;
-    }
-    let fcol = (cx + x * scale - ox) * inv_sx - 0.5;
-    let frow = (cy + y * scale - oy) * inv_sy - 0.5;
-    let rad_x = (half_w * scale * inv_sx).max(0.68);
-    let rad_y = (half_w * scale * inv_sy).max(0.68);
-    let rx = ((rad_x + 0.8).ceil() as isize).min(8);
-    let ry = ((rad_y + 0.8).ceil() as isize).min(8);
-    let c0 = (fcol.floor() as isize - rx).max(0) as usize;
-    let c1 = (fcol.ceil() as isize + rx).min(ow as isize - 1) as usize;
-    let r0 = (frow.floor() as isize - ry).max(0) as usize;
-    let r1 = (frow.ceil() as isize + ry).min(oh as isize - 1) as usize;
-    let inv_rx = 1.0 / rad_x;
-    let inv_ry = 1.0 / rad_y;
-    for r in r0..=r1 {
-        let dy_p = (r as f32 - frow) * inv_ry;
-        let row_off = r * ow;
-        for c in c0..=c1 {
-            let dx_p = (c as f32 - fcol) * inv_rx;
-            let d = (dx_p * dx_p + dy_p * dy_p).sqrt();
-            if d > 1.55 {
-                continue;
-            }
-            let val = a * (1.0 - sstep(0.32, 1.48, d));
-            let idx = row_off + c;
-            if val > cov[idx] {
-                cov[idx] = val;
-                dx_b[idx] = dx * 30.0;
-                dy_b[idx] = dy * 30.0;
-                kind_b[idx] = kind;
-            }
+        if !out.is_empty() {
+            out.push_str("\x1b[0m");
         }
+        out
     }
 }

@@ -1,5 +1,3 @@
-export type RGB = readonly [number, number, number];
-
 export type AnatomyId = 'entity' | 'masculine' | 'feminine';
 
 export type EmotionId =
@@ -15,8 +13,6 @@ export type EmotionId =
   | 'sleepy'
   | 'hunt'
   | 'dream';
-
-export type BehaviorModeId = 'follow' | 'auto' | 'stare' | 'reading' | 'scan' | 'manual';
 
 export type RenderModeId =
   | 'ascii'
@@ -55,7 +51,20 @@ export type BackdropId =
   | 'studio-halo'
   | 'custom';
 
-export type PupilShapeMode = 'auto' | 'round' | 'slit' | 'diamond' | 'w-bar' | 'heart';
+export type BehaviorModeId = 'follow' | 'auto' | 'stare' | 'reading' | 'scan' | 'manual';
+
+export type PupilShapeMode =
+  | 'auto'
+  | 'round'
+  | 'expressive'
+  | 'ovoid'
+  | 'slit'
+  | 'w-bar'
+  | 'diamond'
+  | 'heart';
+
+export type FpsCap = 0 | 60 | 120 | 180;
+export type BlitBackend = 'auto' | 'webgl2' | 'atlas-2d';
 
 export type InspectorTab =
   | 'overview'
@@ -65,6 +74,16 @@ export type InspectorTab =
   | 'appearance'
   | 'animation'
   | 'customization';
+
+export type ExportKind = 'png' | 'json' | 'ansi' | 'ansi256' | 'text' | 'copy';
+
+export type LogKind = 'system' | 'input' | 'eye' | 'api' | 'error';
+
+export interface LogEntry {
+  id: number;
+  kind: LogKind;
+  text: string;
+}
 
 export interface AnatomyParams {
   eyeWidth: number;
@@ -81,62 +100,61 @@ export interface AnatomyParams {
   lashCurl: number;
   eyelinerWeight: number;
   browVisible: boolean;
+  browStrength: number;
   browArch: number;
   browThickness: number;
-  browStrength: number;
   capillaries: number;
+  filamentLength: number;
+  mantlePleats: number;
   pupilShape: PupilShapeMode;
 }
 
 export interface SkinAdjust {
-  hueShift: number;
+  hue: number;
   brightness: number;
   saturation: number;
   temperature: number;
-  useCustom: boolean;
-  customBase: string;
-}
-
-export interface LoveDilationConfig {
-  maxSize: number;
-  intensity: number;
 }
 
 export interface HeartPupilConfig {
   enabled: boolean;
   size: number;
-  color: string;
+  color: string; // #rrggbb
   intensity: number;
-  glowIntensity: number;
+  glow: number;
   pulseSpeed: number;
   pulseAmount: number;
-}
-
-export interface RageSlitConfig {
-  humanEnabled: boolean;
-  intensity: number;
+  /** 0 = 1st-v4 luminous rose, 1 = 4th-v4 deep velvet-rimmed heart pupil. */
+  darkRim: number;
 }
 
 export interface EyeConfig {
   anatomy: AnatomyId;
   anatomyParams: Record<AnatomyId, AnatomyParams>;
   syncAnatomyLook: boolean;
+  profileIris: Record<AnatomyId, string>;
+  profileSkin: Record<AnatomyId, string>;
 
   emotion: EmotionId;
   intensity: number;
   autoReturn: boolean;
 
   behavior: BehaviorModeId;
+  autonomous: boolean;
+
   renderMode: RenderModeId;
   customGlyphs: string;
-  customGlyphsAutoSort: boolean;
-  customGlyphsInvert: boolean;
-  customGlyphsContours: boolean;
+  customAutoSort: boolean;
+  customInvert: boolean;
+  customContours: boolean;
 
   pixelMode: PixelSubMode;
-  pixelAA: boolean;
+  pixelSmoothing: boolean;
   pixelDither: boolean;
   pixelGrid: boolean;
+  adaptiveQuality: boolean;
+  fpsCap: FpsCap;
+  blitBackend: BlitBackend;
 
   colorMode: ColorModeId;
   cellFill: CellFillMode;
@@ -148,8 +166,7 @@ export interface EyeConfig {
   skin: string;
   skinAdjust: SkinAdjust;
   lashColor: string;
-  useCustomLash: boolean;
-  customLash: string;
+  useCustomLashColor: boolean;
 
   brightness: number;
   contrast: number;
@@ -158,6 +175,13 @@ export interface EyeConfig {
   detail: number;
   light: number;
   pupilScale: number;
+
+  rageSlitStrength: number;
+  /** true = 180-frames parabolic lenticular feline slit; false = 1st-v4 razor superellipse. */
+  felineLenticular: boolean;
+  loveDilationMax: number;
+  loveDilationStrength: number;
+  heart: HeartPupilConfig;
 
   speed: number;
   blinkRate: number;
@@ -170,65 +194,66 @@ export interface EyeConfig {
   zoom: number;
   density: number;
   seed: number;
-
-  loveDilation: LoveDilationConfig;
-  heartPupil: HeartPupilConfig;
-  rageSlit: RageSlitConfig;
 }
 
-export interface EyePreset {
-  id: string;
-  label: string;
-  en?: string;
-  builtin?: boolean;
-  patch: Partial<EyeConfig>;
+export interface EyeTelemetry {
+  /** Measured rAF animation update / display-paced FPS. */
+  fps: number;
+  /** Renderer processing FPS = 1000 / avg total CPU frame work (ms). */
+  procFps: number;
+  /** Average frame work time (Rust shade + blit), ms. */
+  frameMs: number;
+  /** Rust/WASM simulation + shading time only, ms. */
+  wasmMs: number;
+  /** Compositing / GPU or Canvas2D blit time, ms. */
+  blitMs: number;
+  /** 95th percentile frame work time over last 120 frames, ms. */
+  p95Ms: number;
+  /** Share of recent frames exceeding the 5.56 ms (180 FPS) budget (0..100). */
+  over180Pct: number;
+  /** Active display backend. */
+  backend: 'webgl2' | 'atlas-2d';
+  /** Current internal Pixel HD scale (1.0 when adaptive quality is off). */
+  hdScale: number;
+  /** Current WASM linear memory in MB. */
+  wasmMemMB: number;
+  cols: number;
+  rows: number;
+  yaw: number;
+  pitch: number;
+  lid: number;
+  pupil: number;
+  time: number;
+  blinkCount: number;
+  saccadeCount: number;
+  tearCount: number;
+  slitWeight: number;
+  heartWeight: number;
+  loveWeight: number;
+  activity: string;
 }
 
 export interface CustomSkinPreset {
   id: string;
-  label: string;
-  skin: string;
+  name: string;
+  baseSkin: string;
   adjust: SkinAdjust;
   swatch: string;
 }
 
-export interface EyeTelemetry {
-  fps: number;
-  frameMs: number;
-  cols: number;
-  rows: number;
-  pixW: number;
-  pixH: number;
-  yaw: number;
-  pitch: number;
-  pupil: number;
-  lid: number;
-  time: number;
-  blinkCount: number;
-  saccadeCount: number;
-  activity: string;
-  rageSlit: number;
-  heartWeight: number;
+export interface EyePreset {
+  id: string;
+  name: string;
+  subtitle: string;
+  anatomy: AnatomyId;
+  builtIn: boolean;
+  swatch: [string, string];
+  emotion?: EmotionId;
+  iris?: string;
+  organism?: string;
+  skin?: string;
+  colorMode?: ColorModeId;
+  renderMode?: RenderModeId;
+  pupilShape?: PupilShapeMode;
+  patch?: Partial<Omit<EyeConfig, 'anatomyParams'>> & { params?: Partial<AnatomyParams> };
 }
-
-export type EyeLogKind = 'info' | 'input' | 'eye' | 'api' | 'error';
-
-export interface EyeLogEntry {
-  id: number;
-  kind: EyeLogKind;
-  text: string;
-}
-
-export interface CommandResult {
-  ok: boolean;
-  message: string;
-  action?: 'api' | 'help' | 'snapshot' | 'ansi' | 'ansi256' | 'text' | 'copy' | 'json' | 'fullscreen' | 'tab' | 'clear';
-  tab?: InspectorTab;
-}
-
-export type EyeEvent =
-  | { type: 'configChange'; config: EyeConfig }
-  | { type: 'log'; entry: EyeLogEntry }
-  | { type: 'action'; name: string; payload?: unknown };
-
-export type EyeListener = (ev: EyeEvent) => void;

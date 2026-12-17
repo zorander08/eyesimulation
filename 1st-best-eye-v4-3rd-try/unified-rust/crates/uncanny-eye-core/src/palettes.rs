@@ -1,11 +1,13 @@
-//! Merged Iris, Organism, Expanded Skin Tone, Lash, Backdrop, and Color Mode palettes.
+//! Unified iris, organism, skin, lash, backdrop, and 10 terminal color-mode palettes.
 //!
-//! Skin palette indices strictly match the UI catalog in `src/eye/catalog.ts`.
-//! All skin adjustments (`SkinAdjust`) apply exclusively to periorbital skin, eyelids,
-//! creases, and blush — never tinting sclera, iris, or pupil.
+//! Skin palettes merge `best-eye/` (primary system) with `3d-best-eye/src/eye/profiles.ts`
+//! and add extreme tones: porcelain-white, deep-obsidian, and stylized-black.
+//! Real-time `SkinAdjust` (hue, brightness, saturation, temperature) is applied ONLY to
+//! skin/lid/crease/blush fields and NEVER alters sclera, iris, or pupil colors.
 
-use crate::math::{adjust_rgb_tone, bayer4, clamp, lerp, u8_to_rgb, Rgb, RgbU8};
-use crate::types::{CellRegion, ColorModeId, EyeConfig, SkinAdjust};
+use crate::config::SkinAdjust;
+use crate::math::{bayer4, clamp, hsl_to_rgb, lerp, luminance, rgb_to_hsl};
+use crate::types::{CellRegion, ColorModeId, Rgb};
 
 #[derive(Clone, Copy, Debug)]
 pub struct IrisPalette {
@@ -14,352 +16,12 @@ pub struct IrisPalette {
     pub base: Rgb,
     pub light: Rgb,
     pub centre: Rgb,
+    /// Glowing lower caustic crescent / inner luminous bloom.
     pub glow: Rgb,
     pub fleck: Rgb,
     pub limbus: Rgb,
     pub crypt: Rgb,
     pub pupil_tint: Rgb,
-}
-
-const fn iris(
-    id: &'static str,
-    deep: [u8; 3],
-    base: [u8; 3],
-    light: [u8; 3],
-    centre: [u8; 3],
-    glow: [u8; 3],
-    fleck: [u8; 3],
-    limbus: [u8; 3],
-    crypt: [u8; 3],
-    pupil_tint: [u8; 3],
-) -> IrisPalette {
-    IrisPalette {
-        id,
-        deep: [deep[0] as f32, deep[1] as f32, deep[2] as f32],
-        base: [base[0] as f32, base[1] as f32, base[2] as f32],
-        light: [light[0] as f32, light[1] as f32, light[2] as f32],
-        centre: [centre[0] as f32, centre[1] as f32, centre[2] as f32],
-        glow: [glow[0] as f32, glow[1] as f32, glow[2] as f32],
-        fleck: [fleck[0] as f32, fleck[1] as f32, fleck[2] as f32],
-        limbus: [limbus[0] as f32, limbus[1] as f32, limbus[2] as f32],
-        crypt: [crypt[0] as f32, crypt[1] as f32, crypt[2] as f32],
-        pupil_tint: [
-            pupil_tint[0] as f32,
-            pupil_tint[1] as f32,
-            pupil_tint[2] as f32,
-        ],
-    }
-}
-
-/// 24 unified Iris palettes merged from v1 (`best-eye`), v2 (`second-best-eye`), and v3 (`3d-best-eye`).
-pub const IRISES: &[IrisPalette] = &[
-    // --- Entity (0..8) ---
-    iris(
-        "ochre",
-        [34, 42, 36],
-        [112, 118, 72],
-        [204, 198, 128],
-        [206, 124, 52],
-        [232, 214, 134],
-        [246, 224, 152],
-        [18, 22, 24],
-        [22, 26, 24],
-        [34, 38, 28],
-    ),
-    iris(
-        "cephalopod",
-        [22, 46, 52],
-        [84, 142, 134],
-        [192, 224, 194],
-        [212, 156, 78],
-        [148, 238, 218],
-        [248, 232, 178],
-        [14, 24, 30],
-        [18, 34, 40],
-        [20, 48, 52],
-    ),
-    iris(
-        "glaucous",
-        [28, 44, 66],
-        [104, 138, 166],
-        [202, 226, 242],
-        [176, 162, 122],
-        [196, 236, 250],
-        [238, 246, 255],
-        [16, 24, 38],
-        [20, 32, 50],
-        [26, 40, 62],
-    ),
-    iris(
-        "amber",
-        [68, 36, 14],
-        [196, 122, 38],
-        [250, 204, 102],
-        [142, 66, 22],
-        [255, 228, 122],
-        [255, 240, 178],
-        [34, 18, 10],
-        [52, 26, 12],
-        [64, 32, 10],
-    ),
-    iris(
-        "crimson",
-        [48, 14, 18],
-        [154, 46, 48],
-        [232, 118, 92],
-        [238, 168, 86],
-        [255, 168, 126],
-        [255, 206, 152],
-        [24, 8, 12],
-        [34, 10, 14],
-        [58, 12, 18],
-    ),
-    iris(
-        "violet",
-        [38, 20, 76],
-        [122, 86, 186],
-        [208, 176, 248],
-        [166, 114, 198],
-        [242, 184, 246],
-        [248, 232, 255],
-        [20, 10, 42],
-        [28, 14, 56],
-        [44, 18, 86],
-    ),
-    iris(
-        "emerald",
-        [16, 48, 38],
-        [56, 148, 108],
-        [164, 234, 168],
-        [148, 208, 116],
-        [176, 248, 188],
-        [236, 252, 208],
-        [10, 28, 22],
-        [14, 38, 28],
-        [14, 52, 40],
-    ),
-    iris(
-        "albino",
-        [96, 66, 76],
-        [182, 154, 162],
-        [242, 232, 232],
-        [188, 92, 98],
-        [252, 218, 224],
-        [255, 248, 246],
-        [62, 46, 56],
-        [88, 56, 68],
-        [112, 48, 62],
-    ),
-    // --- Idealized / v2 defaults (8..12) ---
-    iris(
-        "steel",
-        [22, 44, 78],
-        [78, 134, 186],
-        [168, 218, 250],
-        [112, 174, 216],
-        [158, 232, 255],
-        [232, 248, 255],
-        [14, 24, 44],
-        [18, 34, 60],
-        [20, 44, 82],
-    ),
-    iris(
-        "sapphire",
-        [18, 34, 96],
-        [52, 108, 214],
-        [122, 198, 255],
-        [82, 152, 242],
-        [118, 246, 255],
-        [214, 248, 255],
-        [12, 22, 58],
-        [16, 28, 76],
-        [22, 42, 118],
-    ),
-    iris(
-        "honey",
-        [62, 28, 12],
-        [168, 96, 34],
-        [242, 186, 84],
-        [214, 132, 44],
-        [255, 226, 128],
-        [255, 244, 196],
-        [32, 14, 8],
-        [46, 20, 10],
-        [68, 28, 12],
-    ),
-    iris(
-        "rose-quartz",
-        [76, 24, 58],
-        [184, 78, 126],
-        [246, 158, 192],
-        [222, 112, 148],
-        [255, 212, 196],
-        [255, 238, 242],
-        [40, 12, 34],
-        [58, 18, 46],
-        [82, 22, 62],
-    ),
-    // --- Feminine v3 jewel irises (12..19) ---
-    iris(
-        "cerulean-aria",
-        [24, 42, 106],
-        [64, 128, 224],
-        [152, 212, 255],
-        [174, 226, 246],
-        [118, 242, 255],
-        [232, 248, 255],
-        [18, 24, 62],
-        [20, 32, 78],
-        [24, 44, 112],
-    ),
-    iris(
-        "wisteria-dusk",
-        [44, 24, 96],
-        [128, 86, 208],
-        [212, 166, 252],
-        [242, 194, 232],
-        [255, 168, 228],
-        [250, 232, 255],
-        [24, 14, 54],
-        [34, 18, 72],
-        [46, 22, 102],
-    ),
-    iris(
-        "verdant-mist",
-        [16, 58, 56],
-        [48, 158, 128],
-        [152, 238, 198],
-        [214, 242, 168],
-        [192, 255, 178],
-        [238, 255, 228],
-        [12, 30, 32],
-        [14, 42, 42],
-        [16, 56, 52],
-    ),
-    iris(
-        "sakura-amber",
-        [74, 22, 48],
-        [196, 78, 118],
-        [252, 164, 188],
-        [255, 204, 146],
-        [255, 198, 138],
-        [255, 236, 232],
-        [38, 12, 28],
-        [54, 16, 38],
-        [76, 20, 48],
-    ),
-    iris(
-        "honey-topaz",
-        [76, 38, 14],
-        [214, 142, 42],
-        [255, 218, 118],
-        [255, 236, 168],
-        [255, 242, 146],
-        [255, 250, 216],
-        [38, 18, 8],
-        [56, 26, 10],
-        [72, 34, 12],
-    ),
-    iris(
-        "opal-silver",
-        [46, 54, 88],
-        [152, 166, 208],
-        [228, 234, 252],
-        [238, 206, 244],
-        [176, 242, 255],
-        [252, 250, 255],
-        [28, 32, 54],
-        [38, 42, 70],
-        [44, 52, 86],
-    ),
-    iris(
-        "crimson-nocturne",
-        [62, 12, 28],
-        [184, 38, 68],
-        [252, 122, 142],
-        [255, 182, 118],
-        [255, 152, 116],
-        [255, 224, 218],
-        [30, 8, 16],
-        [46, 10, 22],
-        [62, 10, 26],
-    ),
-    // --- Masculine v3 hunter irises (19..24) ---
-    iris(
-        "shadow-amber",
-        [54, 28, 12],
-        [176, 108, 36],
-        [244, 194, 102],
-        [124, 58, 18],
-        [255, 218, 124],
-        [255, 242, 194],
-        [26, 14, 8],
-        [42, 22, 10],
-        [56, 26, 10],
-    ),
-    iris(
-        "obsidian-jade",
-        [14, 40, 36],
-        [48, 126, 108],
-        [148, 218, 194],
-        [118, 152, 82],
-        [144, 244, 206],
-        [224, 252, 240],
-        [10, 22, 20],
-        [12, 30, 28],
-        [14, 42, 36],
-    ),
-    iris(
-        "ash-violet",
-        [30, 24, 52],
-        [112, 94, 148],
-        [198, 184, 232],
-        [148, 122, 168],
-        [196, 178, 255],
-        [238, 232, 255],
-        [16, 12, 28],
-        [24, 18, 40],
-        [32, 24, 54],
-    ),
-    iris(
-        "crimson-ember",
-        [48, 10, 18],
-        [162, 36, 48],
-        [240, 112, 92],
-        [224, 148, 72],
-        [255, 146, 98],
-        [255, 214, 176],
-        [22, 6, 10],
-        [36, 8, 14],
-        [52, 10, 18],
-    ),
-    iris(
-        "silver-wolf",
-        [36, 42, 52],
-        [134, 146, 162],
-        [220, 228, 238],
-        [162, 170, 182],
-        [216, 236, 252],
-        [248, 252, 255],
-        [18, 22, 28],
-        [28, 32, 40],
-        [36, 42, 52],
-    ),
-];
-
-pub fn get_iris(idx: u8) -> &'static IrisPalette {
-    IRISES.get(idx as usize).unwrap_or(&IRISES[0])
-}
-
-pub fn find_iris_idx(name: &str) -> Option<u8> {
-    let q = name.trim().to_ascii_lowercase().replace(['_', ' '], "-");
-    if q == "azure-aria" {
-        return Some(12);
-    }
-    if q == "steel-ice" {
-        return Some(8);
-    }
-    IRISES.iter().position(|p| p.id == q).map(|i| i as u8)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -378,132 +40,7 @@ pub struct OrganismPalette {
     pub vein: Rgb,
 }
 
-const fn org(
-    id: &'static str,
-    deep: [u8; 3],
-    shadow: [u8; 3],
-    base: [u8; 3],
-    light: [u8; 3],
-    ridge: [u8; 3],
-    sulcus: [u8; 3],
-    cilia: [u8; 3],
-    chroma: [u8; 3],
-    sclera: [u8; 3],
-    sclera_shadow: [u8; 3],
-    vein: [u8; 3],
-) -> OrganismPalette {
-    OrganismPalette {
-        id,
-        deep: [deep[0] as f32, deep[1] as f32, deep[2] as f32],
-        shadow: [shadow[0] as f32, shadow[1] as f32, shadow[2] as f32],
-        base: [base[0] as f32, base[1] as f32, base[2] as f32],
-        light: [light[0] as f32, light[1] as f32, light[2] as f32],
-        ridge: [ridge[0] as f32, ridge[1] as f32, ridge[2] as f32],
-        sulcus: [sulcus[0] as f32, sulcus[1] as f32, sulcus[2] as f32],
-        cilia: [cilia[0] as f32, cilia[1] as f32, cilia[2] as f32],
-        chroma: [chroma[0] as f32, chroma[1] as f32, chroma[2] as f32],
-        sclera: [sclera[0] as f32, sclera[1] as f32, sclera[2] as f32],
-        sclera_shadow: [
-            sclera_shadow[0] as f32,
-            sclera_shadow[1] as f32,
-            sclera_shadow[2] as f32,
-        ],
-        vein: [vein[0] as f32, vein[1] as f32, vein[2] as f32],
-    }
-}
-
-pub const ORGANISMS: &[OrganismPalette] = &[
-    org(
-        "abyssal",
-        [18, 21, 27],
-        [52, 56, 68],
-        [112, 114, 124],
-        [182, 180, 178],
-        [220, 214, 202],
-        [44, 34, 46],
-        [148, 142, 136],
-        [96, 78, 112],
-        [212, 210, 202],
-        [96, 104, 118],
-        [146, 72, 86],
-    ),
-    org(
-        "chitin",
-        [18, 14, 12],
-        [56, 46, 38],
-        [114, 94, 74],
-        [184, 154, 118],
-        [228, 202, 160],
-        [38, 24, 18],
-        [154, 128, 92],
-        [148, 92, 48],
-        [214, 204, 184],
-        [104, 94, 82],
-        [162, 76, 58],
-    ),
-    org(
-        "opal",
-        [28, 26, 36],
-        [78, 74, 92],
-        [146, 142, 154],
-        [210, 206, 208],
-        [242, 236, 232],
-        [86, 58, 78],
-        [188, 178, 190],
-        [144, 108, 146],
-        [226, 224, 222],
-        [122, 120, 140],
-        [166, 86, 114],
-    ),
-    org(
-        "lichen",
-        [16, 20, 15],
-        [48, 56, 44],
-        [104, 114, 90],
-        [170, 178, 140],
-        [216, 218, 178],
-        [34, 42, 30],
-        [138, 148, 114],
-        [136, 134, 68],
-        [208, 212, 194],
-        [94, 106, 92],
-        [138, 86, 74],
-    ),
-    org(
-        "obsidian",
-        [10, 11, 13],
-        [30, 33, 38],
-        [68, 74, 82],
-        [134, 142, 152],
-        [198, 206, 214],
-        [18, 16, 24],
-        [112, 118, 128],
-        [78, 92, 118],
-        [186, 192, 198],
-        [68, 76, 88],
-        [132, 62, 72],
-    ),
-    org(
-        "sanguine",
-        [26, 14, 16],
-        [72, 42, 46],
-        [138, 96, 92],
-        [202, 168, 152],
-        [234, 214, 194],
-        [58, 22, 28],
-        [168, 128, 116],
-        [148, 52, 62],
-        [218, 208, 196],
-        [118, 92, 96],
-        [176, 54, 60],
-    ),
-];
-
-pub fn get_organism(idx: u8) -> &'static OrganismPalette {
-    ORGANISMS.get(idx as usize).unwrap_or(&ORGANISMS[0])
-}
-
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SkinPalette {
     pub id: &'static str,
     pub deep: Rgb,
@@ -520,477 +57,925 @@ pub struct SkinPalette {
     pub sclera: Rgb,
     pub sclera_shadow: Rgb,
     pub vein: Rgb,
+    /// True for very dark / stylized black skins where creases need crisp specular separation.
+    pub ultra_dark: bool,
 }
 
-const fn skin(
-    id: &'static str,
-    deep: [u8; 3],
-    shadow: [u8; 3],
-    base: [u8; 3],
-    light: [u8; 3],
-    highlight: [u8; 3],
-    crease: [u8; 3],
-    blush: [u8; 3],
-    waterline: [u8; 3],
-    caruncle: [u8; 3],
-    lash: [u8; 3],
-    brow: [u8; 3],
-    sclera: [u8; 3],
-    sclera_shadow: [u8; 3],
-    vein: [u8; 3],
-) -> SkinPalette {
-    SkinPalette {
-        id,
-        deep: [deep[0] as f32, deep[1] as f32, deep[2] as f32],
-        shadow: [shadow[0] as f32, shadow[1] as f32, shadow[2] as f32],
-        base: [base[0] as f32, base[1] as f32, base[2] as f32],
-        light: [light[0] as f32, light[1] as f32, light[2] as f32],
-        highlight: [
-            highlight[0] as f32,
-            highlight[1] as f32,
-            highlight[2] as f32,
-        ],
-        crease: [crease[0] as f32, crease[1] as f32, crease[2] as f32],
-        blush: [blush[0] as f32, blush[1] as f32, blush[2] as f32],
-        waterline: [
-            waterline[0] as f32,
-            waterline[1] as f32,
-            waterline[2] as f32,
-        ],
-        caruncle: [caruncle[0] as f32, caruncle[1] as f32, caruncle[2] as f32],
-        lash: [lash[0] as f32, lash[1] as f32, lash[2] as f32],
-        brow: [brow[0] as f32, brow[1] as f32, brow[2] as f32],
-        sclera: [sclera[0] as f32, sclera[1] as f32, sclera[2] as f32],
-        sclera_shadow: [
-            sclera_shadow[0] as f32,
-            sclera_shadow[1] as f32,
-            sclera_shadow[2] as f32,
-        ],
-        vein: [vein[0] as f32, vein[1] as f32, vein[2] as f32],
-    }
+#[derive(Clone, Copy, Debug)]
+pub struct LashColor {
+    pub id: &'static str,
+    pub core: Rgb,
+    pub sheen: Rgb,
 }
 
-/// 15 unified skin presets spanning porcelain-white to stylized-black.
-/// Merged from `best-eye/` (base system) and `3d-best-eye/` (`SKINS`), plus requested extremes.
+#[derive(Clone, Copy, Debug)]
+pub struct Backdrop {
+    pub id: &'static str,
+    pub rgb: Option<Rgb>,
+    pub halo: Option<Rgb>,
+}
+
+/// 22 unified iris palettes combining `second-best-eye`, `3d-best-eye`, and `best-eye`.
+pub const IRISES: &[IrisPalette] = &[
+    // 0: sapphire (second-best-eye dawn sapphire)
+    IrisPalette {
+        id: "sapphire",
+        deep: [18.0, 34.0, 96.0],
+        base: [52.0, 108.0, 214.0],
+        light: [122.0, 198.0, 255.0],
+        centre: [82.0, 152.0, 242.0],
+        glow: [118.0, 246.0, 255.0],
+        fleck: [214.0, 248.0, 255.0],
+        limbus: [12.0, 22.0, 58.0],
+        crypt: [16.0, 28.0, 76.0],
+        pupil_tint: [22.0, 42.0, 118.0],
+    },
+    // 1: steel (second-best-eye default Masculine ice steel)
+    IrisPalette {
+        id: "steel",
+        deep: [22.0, 44.0, 78.0],
+        base: [78.0, 134.0, 186.0],
+        light: [168.0, 218.0, 250.0],
+        centre: [112.0, 174.0, 216.0],
+        glow: [158.0, 232.0, 255.0],
+        fleck: [232.0, 248.0, 255.0],
+        limbus: [14.0, 24.0, 44.0],
+        crypt: [18.0, 34.0, 60.0],
+        pupil_tint: [20.0, 44.0, 82.0],
+    },
+    // 2: honey (second-best-eye)
+    IrisPalette {
+        id: "honey",
+        deep: [62.0, 28.0, 12.0],
+        base: [168.0, 96.0, 34.0],
+        light: [242.0, 186.0, 84.0],
+        centre: [214.0, 132.0, 44.0],
+        glow: [255.0, 226.0, 128.0],
+        fleck: [255.0, 244.0, 196.0],
+        limbus: [32.0, 14.0, 8.0],
+        crypt: [46.0, 20.0, 10.0],
+        pupil_tint: [68.0, 28.0, 12.0],
+    },
+    // 3: rose-quartz (second-best-eye)
+    IrisPalette {
+        id: "rose-quartz",
+        deep: [76.0, 24.0, 58.0],
+        base: [184.0, 78.0, 126.0],
+        light: [246.0, 158.0, 192.0],
+        centre: [222.0, 112.0, 148.0],
+        glow: [255.0, 212.0, 196.0],
+        fleck: [255.0, 238.0, 242.0],
+        limbus: [40.0, 12.0, 34.0],
+        crypt: [58.0, 18.0, 46.0],
+        pupil_tint: [82.0, 22.0, 62.0],
+    },
+    // 4: amethyst-rose (best-eye)
+    IrisPalette {
+        id: "amethyst-rose",
+        deep: [44.0, 18.0, 76.0],
+        base: [138.0, 74.0, 194.0],
+        light: [232.0, 168.0, 248.0],
+        centre: [238.0, 142.0, 188.0],
+        glow: [255.0, 192.0, 226.0],
+        fleck: [255.0, 234.0, 250.0],
+        limbus: [22.0, 10.0, 42.0],
+        crypt: [30.0, 14.0, 56.0],
+        pupil_tint: [48.0, 16.0, 76.0],
+    },
+    // 5: obsidian-silver (best-eye)
+    IrisPalette {
+        id: "obsidian-silver",
+        deep: [22.0, 24.0, 32.0],
+        base: [88.0, 94.0, 108.0],
+        light: [194.0, 202.0, 218.0],
+        centre: [148.0, 140.0, 132.0],
+        glow: [204.0, 218.0, 240.0],
+        fleck: [244.0, 247.0, 255.0],
+        limbus: [10.0, 11.0, 16.0],
+        crypt: [15.0, 17.0, 24.0],
+        pupil_tint: [20.0, 22.0, 32.0],
+    },
+    // 6: ochre (Entity default)
+    IrisPalette {
+        id: "ochre",
+        deep: [34.0, 42.0, 36.0],
+        base: [116.0, 122.0, 74.0],
+        light: [210.0, 204.0, 132.0],
+        centre: [212.0, 128.0, 54.0],
+        glow: [232.0, 214.0, 132.0],
+        fleck: [248.0, 226.0, 156.0],
+        limbus: [18.0, 22.0, 24.0],
+        crypt: [22.0, 26.0, 24.0],
+        pupil_tint: [34.0, 38.0, 28.0],
+    },
+    // 7: cephalopod (Entity)
+    IrisPalette {
+        id: "cephalopod",
+        deep: [22.0, 46.0, 52.0],
+        base: [84.0, 142.0, 134.0],
+        light: [192.0, 224.0, 194.0],
+        centre: [212.0, 156.0, 78.0],
+        glow: [176.0, 238.0, 210.0],
+        fleck: [248.0, 232.0, 178.0],
+        limbus: [14.0, 24.0, 30.0],
+        crypt: [18.0, 34.0, 40.0],
+        pupil_tint: [20.0, 48.0, 52.0],
+    },
+    // 8: glaucous
+    IrisPalette {
+        id: "glaucous",
+        deep: [28.0, 44.0, 66.0],
+        base: [104.0, 138.0, 166.0],
+        light: [202.0, 226.0, 242.0],
+        centre: [176.0, 162.0, 122.0],
+        glow: [196.0, 236.0, 250.0],
+        fleck: [238.0, 246.0, 255.0],
+        limbus: [16.0, 24.0, 38.0],
+        crypt: [20.0, 32.0, 50.0],
+        pupil_tint: [26.0, 40.0, 62.0],
+    },
+    // 9: amber (predator)
+    IrisPalette {
+        id: "amber",
+        deep: [68.0, 36.0, 14.0],
+        base: [196.0, 122.0, 38.0],
+        light: [250.0, 204.0, 102.0],
+        centre: [142.0, 66.0, 22.0],
+        glow: [255.0, 228.0, 122.0],
+        fleck: [255.0, 240.0, 178.0],
+        limbus: [34.0, 18.0, 10.0],
+        crypt: [52.0, 26.0, 12.0],
+        pupil_tint: [64.0, 32.0, 10.0],
+    },
+    // 10: crimson
+    IrisPalette {
+        id: "crimson",
+        deep: [52.0, 12.0, 22.0],
+        base: [168.0, 42.0, 54.0],
+        light: [242.0, 122.0, 104.0],
+        centre: [238.0, 164.0, 92.0],
+        glow: [255.0, 152.0, 122.0],
+        fleck: [255.0, 214.0, 174.0],
+        limbus: [24.0, 8.0, 14.0],
+        crypt: [34.0, 10.0, 16.0],
+        pupil_tint: [58.0, 12.0, 18.0],
+    },
+    // 11: violet
+    IrisPalette {
+        id: "violet",
+        deep: [38.0, 20.0, 76.0],
+        base: [122.0, 86.0, 186.0],
+        light: [208.0, 176.0, 248.0],
+        centre: [166.0, 114.0, 198.0],
+        glow: [242.0, 184.0, 246.0],
+        fleck: [248.0, 232.0, 255.0],
+        limbus: [20.0, 10.0, 42.0],
+        crypt: [28.0, 14.0, 56.0],
+        pupil_tint: [40.0, 18.0, 76.0],
+    },
+    // 12: emerald
+    IrisPalette {
+        id: "emerald",
+        deep: [18.0, 48.0, 34.0],
+        base: [66.0, 148.0, 102.0],
+        light: [178.0, 234.0, 156.0],
+        centre: [198.0, 214.0, 92.0],
+        glow: [190.0, 244.0, 158.0],
+        fleck: [238.0, 252.0, 196.0],
+        limbus: [12.0, 28.0, 20.0],
+        crypt: [14.0, 38.0, 26.0],
+        pupil_tint: [18.0, 46.0, 32.0],
+    },
+    // 13: albino
+    IrisPalette {
+        id: "albino",
+        deep: [96.0, 66.0, 76.0],
+        base: [182.0, 154.0, 162.0],
+        light: [242.0, 232.0, 232.0],
+        centre: [188.0, 92.0, 98.0],
+        glow: [252.0, 224.0, 230.0],
+        fleck: [255.0, 248.0, 246.0],
+        limbus: [62.0, 46.0, 56.0],
+        crypt: [88.0, 56.0, 68.0],
+        pupil_tint: [88.0, 52.0, 64.0],
+    },
+    // 14: cerulean-aria (3d-best-eye default Feminine!)
+    IrisPalette {
+        id: "cerulean-aria",
+        deep: [24.0, 42.0, 106.0],
+        base: [64.0, 128.0, 224.0],
+        light: [152.0, 212.0, 255.0],
+        centre: [174.0, 226.0, 246.0],
+        glow: [118.0, 242.0, 255.0],
+        fleck: [232.0, 248.0, 255.0],
+        limbus: [18.0, 24.0, 62.0],
+        crypt: [20.0, 32.0, 78.0],
+        pupil_tint: [22.0, 38.0, 96.0],
+    },
+    // 15: wisteria-dusk (3d-best-eye Feminine)
+    IrisPalette {
+        id: "wisteria-dusk",
+        deep: [44.0, 24.0, 96.0],
+        base: [128.0, 86.0, 208.0],
+        light: [212.0, 166.0, 252.0],
+        centre: [242.0, 194.0, 232.0],
+        glow: [255.0, 168.0, 228.0],
+        fleck: [250.0, 232.0, 255.0],
+        limbus: [24.0, 14.0, 54.0],
+        crypt: [34.0, 18.0, 72.0],
+        pupil_tint: [38.0, 20.0, 86.0],
+    },
+    // 16: verdant-mist (3d-best-eye Feminine)
+    IrisPalette {
+        id: "verdant-mist",
+        deep: [16.0, 58.0, 56.0],
+        base: [48.0, 158.0, 128.0],
+        light: [152.0, 238.0, 198.0],
+        centre: [214.0, 242.0, 168.0],
+        glow: [192.0, 255.0, 178.0],
+        fleck: [238.0, 255.0, 228.0],
+        limbus: [12.0, 30.0, 32.0],
+        crypt: [14.0, 42.0, 42.0],
+        pupil_tint: [14.0, 48.0, 46.0],
+    },
+    // 17: sakura-amber (3d-best-eye Feminine)
+    IrisPalette {
+        id: "sakura-amber",
+        deep: [74.0, 22.0, 48.0],
+        base: [196.0, 78.0, 118.0],
+        light: [252.0, 164.0, 188.0],
+        centre: [255.0, 204.0, 146.0],
+        glow: [255.0, 198.0, 138.0],
+        fleck: [255.0, 236.0, 232.0],
+        limbus: [38.0, 12.0, 28.0],
+        crypt: [54.0, 16.0, 38.0],
+        pupil_tint: [68.0, 18.0, 44.0],
+    },
+    // 18: honey-topaz (3d-best-eye Feminine)
+    IrisPalette {
+        id: "honey-topaz",
+        deep: [76.0, 38.0, 14.0],
+        base: [214.0, 142.0, 42.0],
+        light: [255.0, 218.0, 118.0],
+        centre: [255.0, 236.0, 168.0],
+        glow: [255.0, 242.0, 146.0],
+        fleck: [255.0, 250.0, 216.0],
+        limbus: [38.0, 18.0, 8.0],
+        crypt: [56.0, 26.0, 10.0],
+        pupil_tint: [68.0, 32.0, 12.0],
+    },
+    // 19: opal-silver (3d-best-eye Feminine)
+    IrisPalette {
+        id: "opal-silver",
+        deep: [46.0, 54.0, 88.0],
+        base: [152.0, 166.0, 208.0],
+        light: [228.0, 234.0, 252.0],
+        centre: [238.0, 206.0, 244.0],
+        glow: [176.0, 242.0, 255.0],
+        fleck: [252.0, 250.0, 255.0],
+        limbus: [28.0, 32.0, 54.0],
+        crypt: [38.0, 42.0, 70.0],
+        pupil_tint: [38.0, 44.0, 76.0],
+    },
+    // 20: crimson-nocturne (3d-best-eye Feminine)
+    IrisPalette {
+        id: "crimson-nocturne",
+        deep: [62.0, 12.0, 28.0],
+        base: [184.0, 38.0, 68.0],
+        light: [252.0, 122.0, 142.0],
+        centre: [255.0, 182.0, 118.0],
+        glow: [255.0, 152.0, 116.0],
+        fleck: [255.0, 224.0, 218.0],
+        limbus: [30.0, 8.0, 16.0],
+        crypt: [46.0, 10.0, 22.0],
+        pupil_tint: [58.0, 12.0, 24.0],
+    },
+    // 21: obsidian-jade (3d-best-eye Masculine)
+    IrisPalette {
+        id: "obsidian-jade",
+        deep: [14.0, 40.0, 36.0],
+        base: [48.0, 126.0, 108.0],
+        light: [148.0, 218.0, 194.0],
+        centre: [118.0, 152.0, 82.0],
+        glow: [144.0, 244.0, 206.0],
+        fleck: [224.0, 252.0, 240.0],
+        limbus: [10.0, 22.0, 20.0],
+        crypt: [12.0, 30.0, 28.0],
+        pupil_tint: [12.0, 34.0, 30.0],
+    },
+    // 22: celestial-jade (merged from 180-frames-best-eye / best-eye)
+    IrisPalette {
+        id: "celestial-jade",
+        deep: [14.0, 48.0, 48.0],
+        base: [38.0, 148.0, 122.0],
+        light: [142.0, 240.0, 194.0],
+        centre: [212.0, 206.0, 118.0],
+        glow: [166.0, 252.0, 204.0],
+        fleck: [236.0, 255.0, 232.0],
+        limbus: [8.0, 26.0, 28.0],
+        crypt: [12.0, 36.0, 36.0],
+        pupil_tint: [12.0, 48.0, 54.0],
+    },
+    // 23: shadow-amber (merged from 2nd-best-eye-v4-2nd-try)
+    IrisPalette {
+        id: "shadow-amber",
+        deep: [54.0, 28.0, 12.0],
+        base: [176.0, 108.0, 36.0],
+        light: [244.0, 194.0, 102.0],
+        centre: [124.0, 58.0, 18.0],
+        glow: [255.0, 218.0, 124.0],
+        fleck: [255.0, 242.0, 194.0],
+        limbus: [26.0, 14.0, 8.0],
+        crypt: [42.0, 22.0, 10.0],
+        pupil_tint: [56.0, 26.0, 10.0],
+    },
+    // 24: ash-violet (merged from 2nd-best-eye-v4-2nd-try)
+    IrisPalette {
+        id: "ash-violet",
+        deep: [30.0, 24.0, 52.0],
+        base: [112.0, 94.0, 148.0],
+        light: [198.0, 184.0, 232.0],
+        centre: [148.0, 122.0, 168.0],
+        glow: [196.0, 178.0, 255.0],
+        fleck: [238.0, 232.0, 255.0],
+        limbus: [16.0, 12.0, 28.0],
+        crypt: [24.0, 18.0, 40.0],
+        pupil_tint: [32.0, 24.0, 54.0],
+    },
+    // 25: crimson-ember (merged from 2nd-best-eye-v4-2nd-try)
+    IrisPalette {
+        id: "crimson-ember",
+        deep: [48.0, 10.0, 18.0],
+        base: [162.0, 36.0, 48.0],
+        light: [240.0, 112.0, 92.0],
+        centre: [224.0, 148.0, 72.0],
+        glow: [255.0, 146.0, 98.0],
+        fleck: [255.0, 214.0, 176.0],
+        limbus: [22.0, 6.0, 10.0],
+        crypt: [36.0, 8.0, 14.0],
+        pupil_tint: [52.0, 10.0, 18.0],
+    },
+    // 26: silver-wolf (merged from 2nd-best-eye-v4-2nd-try)
+    IrisPalette {
+        id: "silver-wolf",
+        deep: [36.0, 42.0, 52.0],
+        base: [134.0, 146.0, 162.0],
+        light: [220.0, 228.0, 238.0],
+        centre: [162.0, 170.0, 182.0],
+        glow: [216.0, 236.0, 252.0],
+        fleck: [248.0, 252.0, 255.0],
+        limbus: [18.0, 22.0, 28.0],
+        crypt: [28.0, 32.0, 40.0],
+        pupil_tint: [36.0, 42.0, 52.0],
+    },
+];
+
+pub const ORGANISMS: &[OrganismPalette] = &[
+    OrganismPalette {
+        id: "abyssal",
+        deep: [18.0, 21.0, 27.0],
+        shadow: [52.0, 56.0, 68.0],
+        base: [112.0, 114.0, 124.0],
+        light: [182.0, 180.0, 178.0],
+        ridge: [220.0, 214.0, 202.0],
+        sulcus: [44.0, 34.0, 46.0],
+        cilia: [148.0, 142.0, 136.0],
+        chroma: [96.0, 78.0, 112.0],
+        sclera: [216.0, 214.0, 206.0],
+        sclera_shadow: [96.0, 104.0, 118.0],
+        vein: [146.0, 72.0, 86.0],
+    },
+    OrganismPalette {
+        id: "chitin",
+        deep: [18.0, 14.0, 12.0],
+        shadow: [56.0, 46.0, 38.0],
+        base: [114.0, 94.0, 74.0],
+        light: [184.0, 154.0, 118.0],
+        ridge: [228.0, 202.0, 160.0],
+        sulcus: [38.0, 24.0, 18.0],
+        cilia: [154.0, 128.0, 92.0],
+        chroma: [148.0, 92.0, 48.0],
+        sclera: [216.0, 206.0, 188.0],
+        sclera_shadow: [104.0, 94.0, 82.0],
+        vein: [162.0, 76.0, 58.0],
+    },
+    OrganismPalette {
+        id: "opal",
+        deep: [28.0, 26.0, 36.0],
+        shadow: [78.0, 74.0, 92.0],
+        base: [146.0, 142.0, 154.0],
+        light: [210.0, 206.0, 208.0],
+        ridge: [242.0, 236.0, 232.0],
+        sulcus: [86.0, 58.0, 78.0],
+        cilia: [188.0, 178.0, 190.0],
+        chroma: [144.0, 108.0, 146.0],
+        sclera: [228.0, 226.0, 224.0],
+        sclera_shadow: [122.0, 120.0, 140.0],
+        vein: [166.0, 86.0, 114.0],
+    },
+    OrganismPalette {
+        id: "lichen",
+        deep: [16.0, 20.0, 15.0],
+        shadow: [48.0, 56.0, 44.0],
+        base: [104.0, 114.0, 90.0],
+        light: [170.0, 178.0, 140.0],
+        ridge: [216.0, 218.0, 178.0],
+        sulcus: [34.0, 42.0, 30.0],
+        cilia: [138.0, 148.0, 114.0],
+        chroma: [136.0, 134.0, 68.0],
+        sclera: [210.0, 214.0, 196.0],
+        sclera_shadow: [94.0, 106.0, 92.0],
+        vein: [138.0, 86.0, 74.0],
+    },
+    OrganismPalette {
+        id: "obsidian",
+        deep: [10.0, 11.0, 13.0],
+        shadow: [30.0, 33.0, 38.0],
+        base: [68.0, 74.0, 82.0],
+        light: [134.0, 142.0, 152.0],
+        ridge: [198.0, 206.0, 214.0],
+        sulcus: [18.0, 16.0, 24.0],
+        cilia: [112.0, 118.0, 128.0],
+        chroma: [78.0, 92.0, 118.0],
+        sclera: [192.0, 198.0, 204.0],
+        sclera_shadow: [68.0, 76.0, 88.0],
+        vein: [132.0, 62.0, 72.0],
+    },
+    OrganismPalette {
+        id: "sanguine",
+        deep: [26.0, 14.0, 16.0],
+        shadow: [72.0, 42.0, 46.0],
+        base: [138.0, 96.0, 92.0],
+        light: [202.0, 168.0, 152.0],
+        ridge: [234.0, 214.0, 194.0],
+        sulcus: [58.0, 22.0, 28.0],
+        cilia: [168.0, 128.0, 116.0],
+        chroma: [148.0, 52.0, 62.0],
+        sclera: [220.0, 210.0, 200.0],
+        sclera_shadow: [118.0, 92.0, 96.0],
+        vein: [176.0, 54.0, 60.0],
+    },
+];
+
+/// 14 curated skin palettes spanning true porcelain-white to deep near-black & stylized onyx.
 pub const SKINS: &[SkinPalette] = &[
-    // 0. True porcelain-white (luminous, crisp pale porcelain)
-    skin(
-        "porcelain-white",
-        [92, 74, 80],
-        [186, 158, 160],
-        [244, 234, 232],
-        [254, 249, 248],
-        [255, 254, 254],
-        [136, 102, 110],
-        [234, 174, 178],
-        [238, 192, 194],
-        [202, 120, 128],
-        [18, 14, 20],
-        [36, 30, 38],
-        [246, 246, 250],
-        [156, 164, 192],
-        [188, 102, 112],
-    ),
-    // 1. Very fair / Porcelain (exact reference tone of v1/v2/v3)
-    skin(
-        "porcelain",
-        [66, 42, 44],
-        [152, 110, 106],
-        [218, 182, 170],
-        [244, 222, 210],
-        [255, 242, 234],
-        [104, 64, 66],
-        [216, 136, 134],
-        [228, 168, 166],
-        [194, 108, 114],
-        [20, 16, 22],
-        [42, 34, 40],
-        [244, 243, 246],
-        [150, 158, 186],
-        [188, 98, 108],
-    ),
-    // 2. Ivory rose (v3)
-    skin(
-        "ivory-rose",
-        [62, 38, 46],
-        [166, 118, 118],
-        [232, 192, 182],
-        [252, 230, 224],
-        [255, 244, 240],
-        [114, 68, 76],
-        [230, 142, 148],
-        [238, 188, 190],
-        [198, 108, 118],
-        [22, 15, 24],
-        [44, 32, 40],
-        [244, 242, 246],
-        [154, 156, 184],
-        [190, 110, 122],
-    ),
-    // 3. Ivory / light (v1)
-    skin(
-        "ivory",
-        [54, 36, 34],
-        [128, 92, 82],
-        [196, 156, 136],
-        [230, 198, 178],
-        [248, 228, 212],
-        [84, 52, 48],
-        [186, 118, 106],
-        [208, 148, 140],
-        [176, 98, 98],
-        [18, 14, 16],
-        [40, 30, 28],
-        [240, 240, 242],
-        [136, 146, 170],
-        [178, 88, 94],
-    ),
-    // 4. Warm peach (v3)
-    skin(
-        "warm-peach",
-        [56, 34, 26],
-        [158, 108, 86],
-        [222, 174, 144],
-        [248, 214, 188],
-        [255, 234, 216],
-        [104, 64, 50],
-        [222, 136, 112],
-        [230, 176, 160],
-        [186, 102, 94],
-        [22, 14, 14],
-        [46, 30, 24],
-        [242, 239, 234],
-        [150, 148, 164],
-        [184, 104, 98],
-    ),
-    // 5. Cool alabaster (v3)
-    skin(
-        "cool-alabaster",
-        [44, 38, 46],
-        [128, 112, 114],
-        [204, 188, 182],
-        [238, 226, 222],
-        [252, 244, 242],
-        [78, 66, 74],
-        [182, 134, 138],
-        [212, 178, 178],
-        [164, 98, 106],
-        [14, 14, 18],
-        [36, 34, 42],
-        [240, 242, 246],
-        [134, 144, 168],
-        [174, 100, 110],
-    ),
-    // 6. Warm sand (v1)
-    skin(
-        "warm-sand",
-        [52, 32, 24],
-        [122, 82, 62],
-        [186, 138, 106],
-        [222, 178, 144],
-        [244, 212, 184],
-        [78, 46, 36],
-        [182, 108, 88],
-        [202, 136, 122],
-        [172, 92, 88],
-        [16, 12, 12],
-        [38, 26, 22],
-        [240, 237, 234],
-        [134, 134, 152],
-        [176, 84, 84],
-    ),
-    // 7. Olive / medium (v1)
-    skin(
-        "olive",
-        [44, 30, 22],
-        [104, 76, 58],
-        [164, 128, 98],
-        [204, 168, 134],
-        [232, 204, 174],
-        [68, 44, 34],
-        [158, 98, 82],
-        [188, 128, 116],
-        [162, 88, 86],
-        [14, 12, 12],
-        [34, 26, 22],
-        [238, 238, 234],
-        [126, 130, 146],
-        [170, 82, 84],
-    ),
-    // 8. Golden honey (v3)
-    skin(
-        "golden-honey",
-        [46, 28, 18],
-        [134, 88, 58],
-        [198, 144, 102],
-        [236, 190, 148],
-        [250, 218, 184],
-        [84, 50, 32],
-        [194, 112, 82],
-        [206, 150, 126],
-        [164, 86, 76],
-        [16, 11, 10],
-        [36, 24, 18],
-        [240, 236, 230],
-        [136, 132, 144],
-        [176, 98, 86],
-    ),
-    // 9. Bronze (v1)
-    skin(
-        "bronze",
-        [34, 18, 14],
-        [82, 48, 34],
-        [138, 90, 64],
-        [182, 130, 96],
-        [218, 172, 138],
-        [50, 26, 20],
-        [148, 76, 66],
-        [176, 110, 102],
-        [152, 78, 78],
-        [10, 8, 8],
-        [26, 18, 16],
-        [238, 235, 232],
-        [128, 124, 140],
-        [168, 76, 78],
-    ),
-    // 10. Espresso / dark (v1)
-    skin(
-        "espresso",
-        [20, 12, 10],
-        [52, 32, 24],
-        [94, 62, 46],
-        [138, 98, 76],
-        [182, 142, 118],
-        [30, 16, 14],
-        [112, 56, 52],
-        [156, 94, 92],
-        [138, 68, 72],
-        [8, 7, 8],
-        [18, 13, 12],
-        [236, 233, 230],
-        [120, 116, 132],
-        [160, 74, 78],
-    ),
-    // 11. Deep ebony / very dark
-    skin(
-        "deep-ebony",
-        [12, 8, 8],
-        [30, 20, 18],
-        [54, 36, 30],
-        [88, 62, 52],
-        [128, 96, 82],
-        [16, 10, 10],
-        [74, 36, 36],
-        [136, 78, 78],
-        [124, 58, 62],
-        [6, 5, 6],
-        [12, 9, 10],
-        [236, 234, 232],
-        [116, 114, 128],
-        [156, 74, 78],
-    ),
-    // 12. Near-black (true deep charcoal-ebony, NOT ordinary brown!)
-    skin(
-        "near-black",
-        [6, 6, 7],
-        [15, 13, 15],
-        [27, 23, 25],
-        [48, 42, 45],
-        [82, 74, 78],
-        [8, 7, 9],
-        [44, 26, 32],
-        [118, 72, 78],
-        [112, 54, 62],
-        [3, 3, 5],
-        [7, 7, 10],
-        [238, 238, 240],
-        [118, 120, 136],
-        [156, 78, 84],
-    ),
-    // 13. Stylized black (cool ink-obsidian with sculpted slate-silver highlights so form reads cleanly)
-    skin(
-        "stylized-black",
-        [4, 4, 6],
-        [11, 13, 18],
-        [20, 23, 32],
-        [46, 52, 70],
-        [92, 106, 138],
-        [4, 4, 7],
-        [30, 24, 42],
-        [96, 76, 98],
-        [98, 56, 76],
-        [2, 2, 4],
-        [4, 5, 8],
-        [242, 244, 248],
-        [116, 126, 152],
-        [152, 82, 96],
-    ),
-    // 14. Moonlight alabaster (v1)
-    skin(
-        "moonlight",
-        [32, 36, 50],
-        [94, 102, 124],
-        [162, 168, 186],
-        [212, 216, 228],
-        [242, 244, 252],
-        [58, 62, 84],
-        [158, 128, 156],
-        [192, 156, 174],
-        [164, 108, 126],
-        [16, 18, 28],
-        [34, 38, 54],
-        [242, 245, 250],
-        [126, 140, 172],
-        [164, 96, 118],
-    ),
+    // 0: porcelain-white (extreme luminous doll porcelain)
+    SkinPalette {
+        id: "porcelain-white",
+        deep: [108.0, 92.0, 98.0],
+        shadow: [188.0, 170.0, 174.0],
+        base: [244.0, 236.0, 235.0],
+        light: [253.0, 249.0, 248.0],
+        highlight: [255.0, 254.0, 254.0],
+        crease: [146.0, 122.0, 128.0],
+        blush: [236.0, 178.0, 184.0],
+        waterline: [238.0, 194.0, 196.0],
+        caruncle: [198.0, 118.0, 126.0],
+        lash: [18.0, 16.0, 22.0],
+        brow: [38.0, 34.0, 42.0],
+        sclera: [246.0, 247.0, 252.0],
+        sclera_shadow: [152.0, 162.0, 194.0],
+        vein: [188.0, 104.0, 116.0],
+        ultra_dark: false,
+    },
+    // 1: porcelain (very light — default Masculine, matching second-best-eye & best-eye)
+    SkinPalette {
+        id: "porcelain",
+        deep: [78.0, 52.0, 56.0],
+        shadow: [152.0, 114.0, 114.0],
+        base: [216.0, 184.0, 174.0],
+        light: [242.0, 220.0, 210.0],
+        highlight: [254.0, 241.0, 234.0],
+        crease: [96.0, 58.0, 62.0],
+        blush: [212.0, 128.0, 134.0],
+        waterline: [222.0, 158.0, 160.0],
+        caruncle: [196.0, 108.0, 116.0],
+        lash: [22.0, 18.0, 24.0],
+        brow: [42.0, 34.0, 40.0],
+        sclera: [244.0, 244.0, 248.0],
+        sclera_shadow: [152.0, 158.0, 186.0],
+        vein: [188.0, 96.0, 108.0],
+        ultra_dark: false,
+    },
+    // 2: ivory-rose (default Feminine — exact 3d-best-eye values)
+    SkinPalette {
+        id: "ivory-rose",
+        deep: [22.0, 14.0, 18.0],
+        shadow: [172.0, 120.0, 118.0],
+        base: [236.0, 194.0, 184.0],
+        light: [252.0, 230.0, 224.0],
+        highlight: [255.0, 244.0, 240.0],
+        crease: [118.0, 72.0, 78.0],
+        blush: [232.0, 144.0, 148.0],
+        waterline: [240.0, 192.0, 192.0],
+        caruncle: [198.0, 108.0, 118.0],
+        lash: [22.0, 15.0, 24.0],
+        brow: [48.0, 34.0, 42.0],
+        sclera: [244.0, 242.0, 244.0],
+        sclera_shadow: [154.0, 156.0, 182.0],
+        vein: [190.0, 112.0, 124.0],
+        ultra_dark: false,
+    },
+    // 3: ivory (best-eye)
+    SkinPalette {
+        id: "ivory",
+        deep: [54.0, 36.0, 34.0],
+        shadow: [128.0, 92.0, 82.0],
+        base: [196.0, 156.0, 136.0],
+        light: [230.0, 198.0, 178.0],
+        highlight: [248.0, 228.0, 212.0],
+        crease: [84.0, 52.0, 48.0],
+        blush: [186.0, 118.0, 106.0],
+        waterline: [208.0, 148.0, 140.0],
+        caruncle: [176.0, 98.0, 98.0],
+        lash: [20.0, 15.0, 16.0],
+        brow: [46.0, 34.0, 30.0],
+        sclera: [238.0, 238.0, 240.0],
+        sclera_shadow: [132.0, 142.0, 166.0],
+        vein: [178.0, 86.0, 92.0],
+        ultra_dark: false,
+    },
+    // 4: cool-alabaster (3d-best-eye)
+    SkinPalette {
+        id: "cool-alabaster",
+        deep: [38.0, 34.0, 44.0],
+        shadow: [130.0, 112.0, 114.0],
+        base: [206.0, 188.0, 182.0],
+        light: [238.0, 226.0, 222.0],
+        highlight: [250.0, 242.0, 240.0],
+        crease: [78.0, 66.0, 74.0],
+        blush: [182.0, 134.0, 138.0],
+        waterline: [212.0, 178.0, 178.0],
+        caruncle: [164.0, 98.0, 106.0],
+        lash: [14.0, 14.0, 18.0],
+        brow: [36.0, 34.0, 40.0],
+        sclera: [236.0, 238.0, 242.0],
+        sclera_shadow: [128.0, 138.0, 160.0],
+        vein: [172.0, 98.0, 108.0],
+        ultra_dark: false,
+    },
+    // 5: warm-peach (3d-best-eye)
+    SkinPalette {
+        id: "warm-peach",
+        deep: [52.0, 30.0, 24.0],
+        shadow: [164.0, 112.0, 88.0],
+        base: [226.0, 176.0, 144.0],
+        light: [248.0, 214.0, 188.0],
+        highlight: [255.0, 234.0, 216.0],
+        crease: [110.0, 68.0, 52.0],
+        blush: [224.0, 136.0, 112.0],
+        waterline: [234.0, 180.0, 164.0],
+        caruncle: [186.0, 102.0, 94.0],
+        lash: [22.0, 14.0, 14.0],
+        brow: [46.0, 30.0, 24.0],
+        sclera: [242.0, 238.0, 232.0],
+        sclera_shadow: [152.0, 148.0, 160.0],
+        vein: [184.0, 104.0, 98.0],
+        ultra_dark: false,
+    },
+    // 6: warm-sand (best-eye)
+    SkinPalette {
+        id: "warm-sand",
+        deep: [52.0, 32.0, 24.0],
+        shadow: [122.0, 82.0, 62.0],
+        base: [186.0, 138.0, 106.0],
+        light: [222.0, 178.0, 144.0],
+        highlight: [244.0, 212.0, 184.0],
+        crease: [78.0, 46.0, 36.0],
+        blush: [182.0, 108.0, 88.0],
+        waterline: [202.0, 136.0, 122.0],
+        caruncle: [172.0, 92.0, 88.0],
+        lash: [18.0, 13.0, 12.0],
+        brow: [42.0, 28.0, 22.0],
+        sclera: [238.0, 235.0, 232.0],
+        sclera_shadow: [134.0, 134.0, 150.0],
+        vein: [176.0, 82.0, 82.0],
+        ultra_dark: false,
+    },
+    // 7: golden-honey (3d-best-eye)
+    SkinPalette {
+        id: "golden-honey",
+        deep: [44.0, 26.0, 16.0],
+        shadow: [142.0, 94.0, 62.0],
+        base: [204.0, 148.0, 106.0],
+        light: [238.0, 192.0, 150.0],
+        highlight: [252.0, 218.0, 182.0],
+        crease: [88.0, 54.0, 34.0],
+        blush: [198.0, 114.0, 84.0],
+        waterline: [210.0, 154.0, 130.0],
+        caruncle: [164.0, 86.0, 76.0],
+        lash: [16.0, 11.0, 10.0],
+        brow: [38.0, 24.0, 18.0],
+        sclera: [240.0, 236.0, 228.0],
+        sclera_shadow: [136.0, 132.0, 142.0],
+        vein: [176.0, 98.0, 86.0],
+        ultra_dark: false,
+    },
+    // 8: olive (best-eye)
+    SkinPalette {
+        id: "olive",
+        deep: [44.0, 30.0, 22.0],
+        shadow: [104.0, 76.0, 58.0],
+        base: [164.0, 128.0, 98.0],
+        light: [204.0, 168.0, 134.0],
+        highlight: [232.0, 204.0, 174.0],
+        crease: [68.0, 44.0, 34.0],
+        blush: [158.0, 98.0, 82.0],
+        waterline: [188.0, 128.0, 116.0],
+        caruncle: [162.0, 88.0, 86.0],
+        lash: [14.0, 12.0, 12.0],
+        brow: [34.0, 26.0, 20.0],
+        sclera: [234.0, 234.0, 230.0],
+        sclera_shadow: [124.0, 128.0, 142.0],
+        vein: [168.0, 80.0, 82.0],
+        ultra_dark: false,
+    },
+    // 9: bronze (best-eye)
+    SkinPalette {
+        id: "bronze",
+        deep: [34.0, 18.0, 14.0],
+        shadow: [82.0, 48.0, 34.0],
+        base: [138.0, 90.0, 64.0],
+        light: [182.0, 130.0, 96.0],
+        highlight: [218.0, 172.0, 138.0],
+        crease: [50.0, 26.0, 20.0],
+        blush: [148.0, 76.0, 66.0],
+        waterline: [176.0, 110.0, 102.0],
+        caruncle: [152.0, 78.0, 78.0],
+        lash: [10.0, 8.0, 8.0],
+        brow: [24.0, 16.0, 14.0],
+        sclera: [236.0, 233.0, 230.0],
+        sclera_shadow: [128.0, 124.0, 138.0],
+        vein: [168.0, 76.0, 78.0],
+        ultra_dark: false,
+    },
+    // 10: espresso (very dark — best-eye)
+    SkinPalette {
+        id: "espresso",
+        deep: [18.0, 10.0, 9.0],
+        shadow: [44.0, 26.0, 20.0],
+        base: [82.0, 52.0, 38.0],
+        light: [126.0, 86.0, 66.0],
+        highlight: [168.0, 126.0, 102.0],
+        crease: [26.0, 14.0, 12.0],
+        blush: [102.0, 48.0, 44.0],
+        waterline: [156.0, 94.0, 92.0],
+        caruncle: [138.0, 68.0, 72.0],
+        lash: [8.0, 7.0, 8.0],
+        brow: [18.0, 12.0, 12.0],
+        sclera: [234.0, 230.0, 226.0],
+        sclera_shadow: [120.0, 116.0, 130.0],
+        vein: [160.0, 72.0, 76.0],
+        ultra_dark: false,
+    },
+    // 11: deep-obsidian (deep near-black melanin skin — truly dark, NOT brown!)
+    SkinPalette {
+        id: "deep-obsidian",
+        deep: [7.0, 5.0, 6.0],
+        shadow: [19.0, 13.0, 13.0],
+        base: [36.0, 25.0, 24.0],
+        light: [64.0, 46.0, 43.0],
+        highlight: [98.0, 74.0, 70.0],
+        crease: [11.0, 7.0, 8.0],
+        blush: [54.0, 26.0, 28.0],
+        waterline: [142.0, 86.0, 86.0],
+        caruncle: [126.0, 62.0, 66.0],
+        lash: [4.0, 4.0, 6.0],
+        brow: [10.0, 8.0, 10.0],
+        sclera: [236.0, 234.0, 232.0],
+        sclera_shadow: [112.0, 110.0, 124.0],
+        vein: [156.0, 72.0, 76.0],
+        ultra_dark: true,
+    },
+    // 12: stylized-black (editorial / anime onyx black with cool slate specular volume)
+    SkinPalette {
+        id: "stylized-black",
+        deep: [4.0, 4.0, 6.0],
+        shadow: [11.0, 12.0, 16.0],
+        base: [20.0, 22.0, 28.0],
+        light: [46.0, 50.0, 64.0],
+        highlight: [88.0, 96.0, 118.0],
+        crease: [6.0, 6.0, 9.0],
+        blush: [34.0, 28.0, 46.0],
+        waterline: [128.0, 96.0, 112.0],
+        caruncle: [118.0, 68.0, 82.0],
+        lash: [3.0, 3.0, 5.0],
+        brow: [8.0, 9.0, 13.0],
+        sclera: [238.0, 240.0, 246.0],
+        sclera_shadow: [108.0, 116.0, 138.0],
+        vein: [150.0, 78.0, 96.0],
+        ultra_dark: true,
+    },
+    // 13: moonlight (cool silver-lavender alabaster — best-eye / 3d-best-eye)
+    SkinPalette {
+        id: "moonlight",
+        deep: [32.0, 36.0, 50.0],
+        shadow: [94.0, 102.0, 124.0],
+        base: [168.0, 174.0, 192.0],
+        light: [216.0, 220.0, 232.0],
+        highlight: [244.0, 246.0, 252.0],
+        crease: [58.0, 62.0, 84.0],
+        blush: [158.0, 128.0, 156.0],
+        waterline: [196.0, 166.0, 184.0],
+        caruncle: [164.0, 108.0, 126.0],
+        lash: [16.0, 18.0, 28.0],
+        brow: [34.0, 36.0, 52.0],
+        sclera: [242.0, 245.0, 250.0],
+        sclera_shadow: [126.0, 140.0, 172.0],
+        vein: [164.0, 96.0, 118.0],
+        ultra_dark: false,
+    },
+    // 14: deep-ebony (merged from 2nd-best-eye-v4-2nd-try)
+    SkinPalette {
+        id: "deep-ebony",
+        deep: [12.0, 8.0, 8.0],
+        shadow: [30.0, 20.0, 18.0],
+        base: [54.0, 36.0, 30.0],
+        light: [88.0, 62.0, 52.0],
+        highlight: [128.0, 96.0, 82.0],
+        crease: [16.0, 10.0, 10.0],
+        blush: [74.0, 36.0, 36.0],
+        waterline: [136.0, 78.0, 78.0],
+        caruncle: [124.0, 58.0, 62.0],
+        lash: [6.0, 5.0, 6.0],
+        brow: [12.0, 9.0, 10.0],
+        sclera: [236.0, 234.0, 232.0],
+        sclera_shadow: [116.0, 114.0, 128.0],
+        vein: [152.0, 76.0, 88.0],
+        ultra_dark: true,
+    },
+    // 15: near-black (merged from 2nd-best-eye-v4-2nd-try)
+    SkinPalette {
+        id: "near-black",
+        deep: [6.0, 6.0, 7.0],
+        shadow: [15.0, 13.0, 15.0],
+        base: [27.0, 23.0, 25.0],
+        light: [48.0, 42.0, 45.0],
+        highlight: [82.0, 74.0, 78.0],
+        crease: [8.0, 7.0, 9.0],
+        blush: [44.0, 26.0, 32.0],
+        waterline: [118.0, 72.0, 78.0],
+        caruncle: [112.0, 54.0, 62.0],
+        lash: [3.0, 3.0, 5.0],
+        brow: [7.0, 7.0, 10.0],
+        sclera: [238.0, 238.0, 240.0],
+        sclera_shadow: [118.0, 120.0, 136.0],
+        vein: [148.0, 76.0, 92.0],
+        ultra_dark: true,
+    },
 ];
 
-pub fn find_skin_idx(name: &str) -> Option<u8> {
-    let q = name.trim().to_ascii_lowercase().replace(['_', ' '], "-");
-    if q == "white" || q == "pale" {
-        return Some(0);
-    }
-    if q == "olive-dusk" {
-        return Some(7);
-    }
-    if q == "warm-bronze" {
-        return Some(9);
-    }
-    if q == "black" || q == "void-black" || q == "ink" {
-        return Some(13);
-    }
-    SKINS.iter().position(|s| s.id == q).map(|i| i as u8)
+pub const LASH_COLORS: &[LashColor] = &[
+    LashColor {
+        id: "obsidian",
+        core: [14.0, 14.0, 20.0],
+        sheen: [108.0, 116.0, 138.0],
+    },
+    LashColor {
+        id: "espresso",
+        core: [34.0, 20.0, 16.0],
+        sheen: [134.0, 102.0, 86.0],
+    },
+    LashColor {
+        id: "ash",
+        core: [48.0, 50.0, 58.0],
+        sheen: [148.0, 154.0, 168.0],
+    },
+    LashColor {
+        id: "indigo",
+        core: [20.0, 22.0, 48.0],
+        sheen: [122.0, 134.0, 196.0],
+    },
+    LashColor {
+        id: "auburn",
+        core: [58.0, 24.0, 20.0],
+        sheen: [164.0, 104.0, 92.0],
+    },
+    LashColor {
+        id: "frost",
+        core: [176.0, 186.0, 204.0],
+        sheen: [242.0, 246.0, 255.0],
+    },
+];
+
+pub const BACKDROPS: &[Backdrop] = &[
+    Backdrop {
+        id: "auto",
+        rgb: None,
+        halo: None,
+    },
+    Backdrop {
+        id: "obsidian",
+        rgb: Some([3.0, 3.0, 4.0]),
+        halo: None,
+    },
+    Backdrop {
+        id: "carbon",
+        rgb: Some([17.0, 19.0, 25.0]),
+        halo: None,
+    },
+    Backdrop {
+        id: "midnight",
+        rgb: Some([8.0, 13.0, 24.0]),
+        halo: None,
+    },
+    Backdrop {
+        id: "espresso",
+        rgb: Some([19.0, 15.0, 13.0]),
+        halo: None,
+    },
+    Backdrop {
+        id: "slate",
+        rgb: Some([24.0, 30.0, 38.0]),
+        halo: None,
+    },
+    Backdrop {
+        id: "studio-halo",
+        rgb: Some([8.0, 10.0, 14.0]),
+        halo: Some([42.0, 48.0, 64.0]),
+    },
+    Backdrop {
+        id: "custom",
+        rgb: None,
+        halo: None,
+    },
+];
+
+pub const CUSTOM_BACKDROP_INDEX: usize = 7;
+
+pub fn find_iris(name: &str) -> Option<usize> {
+    let q = name.trim().to_ascii_lowercase();
+    IRISES.iter().position(|p| p.id == q)
 }
 
-pub const LASH_COLORS: &[RgbU8] = &[
-    [18, 16, 22],    // obsidian
-    [34, 20, 16],    // espresso
-    [48, 50, 58],    // ash
-    [20, 22, 48],    // indigo
-    [58, 24, 20],    // auburn
-    [176, 186, 204], // frost / silver
-];
+pub fn find_organism(name: &str) -> Option<usize> {
+    let q = name.trim().to_ascii_lowercase();
+    ORGANISMS.iter().position(|p| p.id == q)
+}
 
-/// Resolves the final periorbital `SkinPalette` applying `SkinAdjust` strictly to
-/// skin/eyelid/crease/blush/shadow channels — sclera, sclera_shadow, iris, and pupil stay pure!
-pub fn resolve_skin(
-    idx: u8,
-    adj: &SkinAdjust,
-    lash_idx: u8,
+pub fn find_skin(name: &str) -> Option<usize> {
+    let q = name.trim().to_ascii_lowercase();
+    SKINS.iter().position(|p| p.id == q)
+}
+
+fn adjust_skin_rgb(c: Rgb, adj: SkinAdjust) -> Rgb {
+    let (h, s, l) = rgb_to_hsl(c[0] / 255.0, c[1] / 255.0, c[2] / 255.0);
+    let nh = (h + adj.hue).rem_euclid(360.0);
+    let ns = clamp(s + adj.saturation, 0.0, 1.0);
+    let nl = clamp(l + adj.brightness, 0.015, 0.995);
+    let mut rgb = hsl_to_rgb(nh, ns, nl);
+    // Warmth / temperature shift (warm = +R +subtle G -B, cool = -R +B)
+    let t = adj.temperature * 0.14;
+    rgb[0] = clamp(rgb[0] + t, 0.0, 1.0);
+    rgb[1] = clamp(rgb[1] + t * 0.25, 0.0, 1.0);
+    rgb[2] = clamp(rgb[2] - t * 1.15, 0.0, 1.0);
+    [rgb[0] * 255.0, rgb[1] * 255.0, rgb[2] * 255.0]
+}
+
+/// Resolves the effective skin palette with real-time HSL/temperature grading and optional
+/// custom lash color. Strictly preserves `sclera`, `sclera_shadow`, and `vein` so skin
+/// adjustments never stain the eyeball.
+pub fn resolve_skin_palette(
+    skin_idx: usize,
+    adj: SkinAdjust,
+    lash_idx: usize,
     use_custom_lash: bool,
-    custom_lash: RgbU8,
 ) -> SkinPalette {
-    let mut s = if adj.use_custom {
-        let base = u8_to_rgb(adj.custom_base);
-        let l = (0.299 * base[0] + 0.587 * base[1] + 0.114 * base[2]) / 255.0;
-        let is_dark = l < 0.22;
-        SkinPalette {
-            id: "custom",
-            deep: [base[0] * 0.26, base[1] * 0.22, base[2] * 0.24],
-            shadow: [base[0] * 0.64, base[1] * 0.56, base[2] * 0.58],
-            base,
-            light: if is_dark {
-                [
-                    clamp(base[0] * 1.45 + 16.0, 0.0, 255.0),
-                    clamp(base[1] * 1.45 + 14.0, 0.0, 255.0),
-                    clamp(base[2] * 1.50 + 18.0, 0.0, 255.0),
-                ]
-            } else {
-                [
-                    lerp(base[0], 255.0, 0.36),
-                    lerp(base[1], 250.0, 0.36),
-                    lerp(base[2], 246.0, 0.36),
-                ]
-            },
-            highlight: if is_dark {
-                [
-                    clamp(base[0] * 1.9 + 38.0, 0.0, 255.0),
-                    clamp(base[1] * 1.9 + 36.0, 0.0, 255.0),
-                    clamp(base[2] * 2.0 + 44.0, 0.0, 255.0),
-                ]
-            } else {
-                [
-                    lerp(base[0], 255.0, 0.72),
-                    lerp(base[1], 253.0, 0.72),
-                    lerp(base[2], 251.0, 0.72),
-                ]
-            },
-            crease: [base[0] * 0.44, base[1] * 0.34, base[2] * 0.38],
-            blush: [
-                clamp(lerp(base[0], 224.0, 0.26), 0.0, 255.0),
-                clamp(lerp(base[1], 112.0, 0.26), 0.0, 255.0),
-                clamp(lerp(base[2], 122.0, 0.26), 0.0, 255.0),
-            ],
-            waterline: [
-                clamp(lerp(base[0], 228.0, 0.48), 80.0, 245.0),
-                clamp(lerp(base[1], 164.0, 0.48), 64.0, 210.0),
-                clamp(lerp(base[2], 168.0, 0.48), 68.0, 212.0),
-            ],
-            caruncle: [182.0, 98.0, 106.0],
-            lash: [18.0, 16.0, 22.0],
-            brow: [34.0, 28.0, 34.0],
-            // Sclera remains pure and neutral!
-            sclera: [242.0, 242.0, 245.0],
-            sclera_shadow: [138.0, 146.0, 172.0],
-            vein: [178.0, 92.0, 100.0],
+    let mut s = SKINS[skin_idx.min(SKINS.len() - 1)];
+    if !adj.is_identity() {
+        s.deep = adjust_skin_rgb(s.deep, adj);
+        s.shadow = adjust_skin_rgb(s.shadow, adj);
+        s.base = adjust_skin_rgb(s.base, adj);
+        s.light = adjust_skin_rgb(s.light, adj);
+        s.highlight = adjust_skin_rgb(s.highlight, adj);
+        s.crease = adjust_skin_rgb(s.crease, adj);
+        s.blush = adjust_skin_rgb(s.blush, adj);
+        // Re-check ultra_dark if user pushed brightness very low
+        if luminance(s.base[0], s.base[1], s.base[2]) < 0.16 {
+            s.ultra_dark = true;
+            s.light = [
+                (s.light[0] + 10.0).min(255.0),
+                (s.light[1] + 10.0).min(255.0),
+                (s.light[2] + 12.0).min(255.0),
+            ];
+            s.highlight = [
+                (s.highlight[0] + 22.0).min(255.0),
+                (s.highlight[1] + 22.0).min(255.0),
+                (s.highlight[2] + 26.0).min(255.0),
+            ];
         }
-    } else {
-        *SKINS.get(idx as usize).unwrap_or(&SKINS[1])
-    };
-
-    let needs_adj = adj.hue_shift.abs() > 0.1
-        || (adj.brightness - 1.0).abs() > 0.002
-        || (adj.saturation - 1.0).abs() > 0.002
-        || adj.temperature.abs() > 0.002;
-    if needs_adj {
-        let h = adj.hue_shift;
-        let br = adj.brightness;
-        let sa = adj.saturation;
-        let tm = adj.temperature;
-        s.deep = adjust_rgb_tone(s.deep, h, br, sa, tm);
-        s.shadow = adjust_rgb_tone(s.shadow, h, br, sa, tm);
-        s.base = adjust_rgb_tone(s.base, h, br, sa, tm);
-        s.light = adjust_rgb_tone(s.light, h, br, sa, tm);
-        s.highlight = adjust_rgb_tone(s.highlight, h, br, sa, tm);
-        s.crease = adjust_rgb_tone(s.crease, h, br, sa, tm);
-        s.blush = adjust_rgb_tone(s.blush, h * 0.6, br, sa, tm * 0.5);
-        // Keep sclera, sclera_shadow, vein untouched!
     }
-
-    // Apply lash/brow tint
     if use_custom_lash {
-        let lc = u8_to_rgb(custom_lash);
-        s.lash = lc;
+        let lc = LASH_COLORS[lash_idx.min(LASH_COLORS.len() - 1)];
+        s.lash = lc.core;
         s.brow = [
-            lerp(lc[0], 48.0, 0.28),
-            lerp(lc[1], 44.0, 0.28),
-            lerp(lc[2], 50.0, 0.28),
-        ];
-    } else if lash_idx != 0 {
-        let lc = u8_to_rgb(
-            *LASH_COLORS
-                .get(lash_idx as usize)
-                .unwrap_or(&LASH_COLORS[0]),
-        );
-        s.lash = lc;
-        s.brow = [
-            clamp(lc[0] * 1.15 + 14.0, 0.0, 255.0),
-            clamp(lc[1] * 1.15 + 12.0, 0.0, 255.0),
-            clamp(lc[2] * 1.15 + 14.0, 0.0, 255.0),
+            lerp(lc.core[0], lc.sheen[0], 0.22),
+            lerp(lc.core[1], lc.sheen[1], 0.22),
+            lerp(lc.core[2], lc.sheen[2], 0.22),
         ];
     }
     s
 }
-
-pub const BACKDROPS: &[Option<RgbU8>] = &[
-    None,               // 0: auto (by color mode)
-    Some([3, 3, 4]),    // 1: obsidian
-    Some([17, 19, 25]), // 2: carbon
-    Some([8, 13, 24]),  // 3: midnight
-    Some([19, 15, 13]), // 4: espresso
-    Some([24, 30, 38]), // 5: slate
-    Some([8, 10, 14]),  // 6: studio-halo
-];
 
 pub fn color_mode_void_bg(mode: ColorModeId) -> Rgb {
     match mode {
@@ -1006,45 +991,50 @@ pub fn color_mode_void_bg(mode: ColorModeId) -> Rgb {
     }
 }
 
-pub fn resolve_void_bg(config: &EyeConfig) -> Rgb {
-    if config.use_custom_bg {
-        return u8_to_rgb(config.custom_bg);
+pub fn resolve_backdrop_rgb(mode: ColorModeId, backdrop_idx: usize) -> Rgb {
+    let b = BACKDROPS[backdrop_idx.min(BACKDROPS.len() - 1)];
+    b.rgb.unwrap_or_else(|| color_mode_void_bg(mode))
+}
+
+pub fn resolve_backdrop_rgb_custom(
+    mode: ColorModeId,
+    backdrop_idx: usize,
+    custom_bg: [u8; 3],
+) -> Rgb {
+    if backdrop_idx == CUSTOM_BACKDROP_INDEX {
+        [custom_bg[0] as f32, custom_bg[1] as f32, custom_bg[2] as f32]
+    } else {
+        resolve_backdrop_rgb(mode, backdrop_idx)
     }
-    if let Some(Some(rgb)) = BACKDROPS.get(config.backdrop_idx as usize) {
-        return u8_to_rgb(*rgb);
-    }
-    color_mode_void_bg(config.color_mode)
 }
 
 #[inline]
-pub fn apply_color_grade(rgb: Rgb, brightness: f32, contrast: f32, saturation: f32) -> Rgb {
+pub fn apply_color_grade(rgb: &mut Rgb, brightness: f32, contrast: f32, saturation: f32) {
     let mut r = rgb[0];
     let mut g = rgb[1];
     let mut b = rgb[2];
-    if (saturation - 1.0).abs() > 0.004 {
+    if (saturation - 1.0).abs() > 0.002 {
         let l = 0.299 * r + 0.587 * g + 0.114 * b;
         r = l + (r - l) * saturation;
         g = l + (g - l) * saturation;
         b = l + (b - l) * saturation;
     }
-    if (contrast - 1.0).abs() > 0.004 {
+    if (contrast - 1.0).abs() > 0.002 {
         r = (r - 120.0) * contrast + 120.0;
         g = (g - 120.0) * contrast + 120.0;
         b = (b - 120.0) * contrast + 120.0;
     }
-    if (brightness - 1.0).abs() > 0.004 {
+    if (brightness - 1.0).abs() > 0.002 {
         r *= brightness;
         g *= brightness;
         b *= brightness;
     }
-    [
-        clamp(r, 0.0, 255.0),
-        clamp(g, 0.0, 255.0),
-        clamp(b, 0.0, 255.0),
-    ]
+    rgb[0] = clamp(r, 0.0, 255.0);
+    rgb[1] = clamp(g, 0.0, 255.0);
+    rgb[2] = clamp(b, 0.0, 255.0);
 }
 
-const ANSI16_RGB: [[f32; 3]; 16] = [
+const ANSI16_RGB: [Rgb; 16] = [
     [0.0, 0.0, 0.0],
     [170.0, 0.0, 0.0],
     [0.0, 170.0, 0.0],
@@ -1133,61 +1123,59 @@ fn sample_gradient(ramp: &[Rgb], t: f32) -> Rgb {
 }
 
 #[inline]
-fn nearest_cube(v: f32) -> usize {
-    if v < 48.0 {
-        0
-    } else if v < 115.0 {
-        1
-    } else {
-        (((v - 35.0) / 40.0).floor() as usize).min(5)
-    }
-}
-
-fn quantize256(r: f32, g: f32, b: f32) -> (Rgb, i32) {
-    let ri = nearest_cube(r);
-    let gi = nearest_cube(g);
-    let bi = nearest_cube(b);
-    let cr = CUBE_LEVELS[ri];
-    let cg = CUBE_LEVELS[gi];
-    let cb = CUBE_LEVELS[bi];
+pub fn quantize_256(r: f32, g: f32, b: f32) -> (Rgb, u8) {
+    let nearest = |v: f32| -> usize {
+        if v < 48.0 {
+            0
+        } else if v < 115.0 {
+            1
+        } else {
+            (((v - 35.0) / 40.0).floor() as usize).min(5)
+        }
+    };
+    let ri = nearest(r);
+    let gi = nearest(g);
+    let bi = nearest(b);
+    let (cr, cg, cb) = (CUBE_LEVELS[ri], CUBE_LEVELS[gi], CUBE_LEVELS[bi]);
     let c_dist = (r - cr) * (r - cr) + (g - cg) * (g - cg) + (b - cb) * (b - cb);
 
-    let avg = (r + g + b) / 3.0;
+    let avg = (r + g + b) * (1.0 / 3.0);
     let gray_idx = if avg < 4.0 {
-        0
+        0usize
     } else if avg > 243.0 {
-        23
+        23usize
     } else {
         clamp(((avg - 8.0) / 10.0).round(), 0.0, 23.0) as usize
     };
-    let gv = 8.0 + (gray_idx as f32) * 10.0;
+    let gv = 8.0 + gray_idx as f32 * 10.0;
     let g_dist = (r - gv) * (r - gv) + (g - gv) * (g - gv) + (b - gv) * (b - gv);
-
     if g_dist < c_dist {
-        ([gv, gv, gv], 232 + gray_idx as i32)
+        ([gv, gv, gv], (232 + gray_idx) as u8)
     } else {
-        ([cr, cg, cb], (16 + 36 * ri + 6 * gi + bi) as i32)
+        ([cr, cg, cb], (16 + 36 * ri + 6 * gi + bi) as u8)
     }
 }
 
-fn quantize16(r: f32, g: f32, b: f32) -> (Rgb, i32) {
+#[inline]
+pub fn quantize_16(r: f32, g: f32, b: f32) -> (Rgb, u8) {
     let mut best = 0usize;
-    let mut best_d = 1e9f32;
+    let mut best_d = f32::MAX;
     for (i, p) in ANSI16_RGB.iter().enumerate() {
         let dr = r - p[0];
         let dg = g - p[1];
         let db = b - p[2];
-        let d = dr * dr * 0.30 + dg * dg * 0.59 + db * db * 0.11;
+        let d = dr * dr * 0.3 + dg * dg * 0.59 + db * db * 0.11;
         if d < best_d {
             best_d = d;
             best = i;
         }
     }
-    (ANSI16_RGB[best], best as i32)
+    (ANSI16_RGB[best], best as u8)
 }
 
-/// Maps raw shaded RGB through the selected `ColorModeId`. Returns `(mapped_rgb, ansi_index_or_neg1)`.
+/// Maps raw RGB (`0..255`) through the selected `ColorModeId` without allocations.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub fn transform_color(
     r: f32,
     g: f32,
@@ -1197,43 +1185,42 @@ pub fn transform_color(
     col: usize,
     row: usize,
     is_bg: bool,
-) -> (Rgb, i32) {
-    if matches!(mode, ColorModeId::TrueColor) {
-        return (
+) -> (Rgb, i16) {
+    let lum = luminance(r, g, b);
+    match mode {
+        ColorModeId::TrueColor => (
             [
                 clamp(r, 0.0, 255.0),
                 clamp(g, 0.0, 255.0),
                 clamp(b, 0.0, 255.0),
             ],
             -1,
-        );
-    }
-    let lum = clamp((0.299 * r + 0.587 * g + 0.114 * b) / 255.0, 0.0, 1.0);
-    match mode {
-        ColorModeId::TrueColor => unreachable!(),
+        ),
         ColorModeId::Ansi256 => {
             let d = (bayer4(col, row) - 0.5) * 18.0;
-            quantize256(
+            let (c, idx) = quantize_256(
                 clamp(r + d, 0.0, 255.0),
                 clamp(g + d, 0.0, 255.0),
                 clamp(b + d, 0.0, 255.0),
-            )
+            );
+            (c, idx as i16)
         }
         ColorModeId::Ansi16 => {
-            if is_bg {
-                quantize16(
+            let (c, idx) = if is_bg {
+                quantize_16(
                     clamp(r * 0.68, 0.0, 255.0),
                     clamp(g * 0.68, 0.0, 255.0),
                     clamp(b * 0.68, 0.0, 255.0),
                 )
             } else {
                 let d = (bayer4(col, row) - 0.5) * 46.0;
-                quantize16(
+                quantize_16(
                     clamp(r * 1.08 + d, 0.0, 255.0),
                     clamp(g * 1.08 + d, 0.0, 255.0),
                     clamp(b * 1.08 + d, 0.0, 255.0),
                 )
-            }
+            };
+            (c, idx as i16)
         }
         ColorModeId::Mono => {
             let s = if is_bg { lum * 0.88 } else { lum.powf(0.92) };
@@ -1262,54 +1249,58 @@ pub fn transform_color(
             );
             let mut out =
                 sample_gradient(if is_iris { COLD_IRIS } else { COLD_RAMP }, lum.powf(0.94));
-            if matches!(region, CellRegion::Vein | CellRegion::Caruncle) {
-                out[0] = lerp(out[0], 122.0, 0.5);
-                out[1] = lerp(out[1], 74.0, 0.42);
-                out[2] = lerp(out[2], 148.0, 0.6);
+            if matches!(
+                region,
+                CellRegion::Vein | CellRegion::Caruncle | CellRegion::HeartPupil
+            ) {
+                out[0] = lerp(out[0], 148.0, 0.45);
+                out[1] = lerp(out[1], 88.0, 0.35);
+                out[2] = lerp(out[2], 168.0, 0.55);
             }
-            if matches!(region, CellRegion::Lash) {
+            if matches!(region, CellRegion::Lash | CellRegion::LashLine) {
                 out[0] *= 0.45;
                 out[1] *= 0.52;
-                out[2] *= 0.6;
+                out[2] *= 0.60;
             }
             if is_bg {
                 out[0] *= 0.88;
                 out[1] *= 0.88;
-                out[2] *= 0.9;
+                out[2] *= 0.90;
             }
             (out, -1)
         }
         ColorModeId::Biolum => {
             let out = match region {
-                CellRegion::Iris
-                | CellRegion::Collarette
-                | CellRegion::Fleck
-                | CellRegion::HeartPupil
-                | CellRegion::HeartRim => {
+                CellRegion::Iris | CellRegion::Collarette | CellRegion::Fleck => {
                     sample_gradient(BIO_IRIS, clamp(lum * 1.18, 0.0, 1.0).powf(0.85))
                 }
-                CellRegion::Vein | CellRegion::Filament | CellRegion::Cilia => {
-                    sample_gradient(BIO_VEIN, clamp(lum * 1.15, 0.0, 1.0))
+                CellRegion::Vein
+                | CellRegion::Filament
+                | CellRegion::Cilia
+                | CellRegion::HeartPupil
+                | CellRegion::HeartRim => {
+                    sample_gradient(BIO_VEIN, clamp(lum * 1.2 + 0.15, 0.0, 1.0))
                 }
                 CellRegion::Catchlight | CellRegion::Meniscus | CellRegion::Tear if !is_bg => {
                     [196.0 + lum * 59.0, 248.0, 248.0]
                 }
-                CellRegion::Lash => sample_gradient(BIO_BODY, clamp(lum * 0.65, 0.0, 0.6)),
+                CellRegion::Lash | CellRegion::LashLine => {
+                    sample_gradient(BIO_BODY, clamp(lum * 0.65, 0.0, 0.6))
+                }
                 _ => sample_gradient(BIO_BODY, (if is_bg { lum * 0.72 } else { lum }).powf(0.98)),
             };
             (out, -1)
         }
         ColorModeId::Thermal => {
             let heat = match region {
-                CellRegion::Iris
-                | CellRegion::Collarette
-                | CellRegion::Fleck
-                | CellRegion::HeartPupil
-                | CellRegion::HeartRim => clamp(lum * 1.18 + 0.14, 0.0, 1.0),
+                CellRegion::Iris | CellRegion::Collarette | CellRegion::Fleck => {
+                    clamp(lum * 1.18 + 0.14, 0.0, 1.0)
+                }
+                CellRegion::HeartPupil | CellRegion::HeartRim => clamp(0.72 + lum * 0.28, 0.0, 1.0),
                 CellRegion::Vein | CellRegion::LidMargin | CellRegion::Caruncle => {
                     clamp(lum * 0.9 + 0.22, 0.0, 1.0)
                 }
-                CellRegion::Pupil | CellRegion::Lash => 0.06 + lum * 0.42,
+                CellRegion::Pupil | CellRegion::Lash | CellRegion::LashLine => 0.06 + lum * 0.42,
                 CellRegion::Catchlight | CellRegion::Tear => {
                     if is_bg {
                         lum * 0.65
@@ -1325,48 +1316,15 @@ pub fn transform_color(
         ColorModeId::Sanguine => (sample_gradient(SANGUINE_RAMP, lum.powf(0.95)), -1),
         ColorModeId::Mycelium => {
             let mut out = sample_gradient(MYCELIUM_RAMP, lum.powf(0.94));
-            if matches!(region, CellRegion::Iris | CellRegion::Fleck) {
+            if matches!(
+                region,
+                CellRegion::Iris | CellRegion::Fleck | CellRegion::HeartPupil
+            ) {
                 out[0] = (out[0] * 1.06 + 8.0).min(255.0);
                 out[1] = (out[1] * 1.08 + 6.0).min(255.0);
                 out[2] *= 0.82;
             }
             (out, -1)
-        }
-    }
-}
-
-pub fn write_ansi_code(buf: &mut String, rgb: Rgb, idx: i32, is_bg: bool, mode: ColorModeId) {
-    use core::fmt::Write;
-    let r = clamp(rgb[0], 0.0, 255.0).round() as u8;
-    let g = clamp(rgb[1], 0.0, 255.0).round() as u8;
-    let b = clamp(rgb[2], 0.0, 255.0).round() as u8;
-    match mode {
-        ColorModeId::Ansi16 if idx >= 0 => {
-            let code = if is_bg {
-                if idx < 8 {
-                    40 + idx
-                } else {
-                    100 + (idx - 8)
-                }
-            } else if idx < 8 {
-                30 + idx
-            } else {
-                90 + (idx - 8)
-            };
-            let _ = write!(buf, "\x1b[{}m", code);
-        }
-        ColorModeId::Ansi256 if idx >= 0 => {
-            let _ = write!(buf, "\x1b[{};5;{}m", if is_bg { 48 } else { 38 }, idx);
-        }
-        _ => {
-            let _ = write!(
-                buf,
-                "\x1b[{};2;{};{};{}m",
-                if is_bg { 48 } else { 38 },
-                r,
-                g,
-                b
-            );
         }
     }
 }

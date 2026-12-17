@@ -1,29 +1,48 @@
 {
-  "name": "react-vite-tailwind",
-  "private": true,
-  "version": "0.0.0",
-  "type": "module",
+  "name": "uncanny-eye",
+  "version": "4.2.0",
+  "dependencies": {
+    "clsx": "^2.1.1",
+    "lucide-react": "^1.94.0",
+    "react": "^19.2.6",
+    "react-dom": "^19.2.6",
+    "tailwind-merge": "^3.4.0"
+  },
   "scripts": {
+    "test": "vitest run",
     "dev": "vite",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "test:watch": "vitest",
+    "wasm:build": "node scripts/build-wasm.mjs",
+    "wasm:verify": "node scripts/verify-wasm.mjs",
+    "rust:build": "cargo build --release --manifest-path rust/Cargo.toml -p uncanny-eye-cli",
+    "rust:test": "cargo test --workspace --manifest-path rust/Cargo.toml",
+    "bench:wasm": "node scripts/bench-wasm.mjs",
+    "bench:all": "node scripts/bench-wasm.mjs"
   },
-  "dependencies": {
-    "clsx": "2.1.1",
-    "lucide-react": "^1.94.0",
-    "react": "19.2.6",
-    "react-dom": "19.2.6",
-    "tailwind-merge": "3.4.0"
-  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "private": "true",
+  "type": "module",
+  "description": "UNCANNY EYE — one final Rust/WASM procedural eye: offline single-file studio, Inspector, agent API, Rust CLI.",
   "devDependencies": {
-    "@tailwindcss/vite": "4.1.17",
-    "@types/node": "22.19.17",
-    "@types/react": "19.2.7",
-    "@types/react-dom": "19.2.3",
-    "@vitejs/plugin-react": "5.1.1",
-    "tailwindcss": "4.1.17",
-    "typescript": "5.9.3",
-    "vite": "7.3.7",
-    "vite-plugin-singlefile": "2.3.0"
+    "@tailwindcss/vite": "^4.1.17",
+    "@testing-library/jest-dom": "^6.9.1",
+    "@testing-library/react": "^16.3.3",
+    "@testing-library/user-event": "^14.6.15",
+    "@types/node": "^22.19.17",
+    "@types/react": "^19.2.7",
+    "@types/react-dom": "^19.2.3",
+    "@vitejs/plugin-react": "^5.1.1",
+    "jsdom": "^29.1.1",
+    "playwright": "^1.66.0",
+    "tailwindcss": "^4.1.17",
+    "typescript": "^5.9.3",
+    "vite": "^7.3.7",
+    "vite-plugin-singlefile": "^2.3.0",
+    "vitest": "^4.1.12"
   }
 }

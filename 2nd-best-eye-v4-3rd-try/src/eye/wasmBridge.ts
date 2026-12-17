@@ -22,6 +22,7 @@ import {
   RENDER_MODES,
   SKINS,
 } from './catalog';
+import { PresetApiClient, loadSavedApiBaseUrl } from './presetApi';
 import {
   cloneAnatomyParams,
   loadCustomSkins,
@@ -50,8 +51,9 @@ import type {
   RenderModeId,
   SkinAdjust,
 } from './types';
+import { WASM_BASE64, WASM_BYTE_LENGTH, WASM_EXPORT_COUNT, WASM_SHA256 } from './wasmBytes';
 
-interface WasmExports {
+export interface WasmExports {
   memory: WebAssembly.Memory;
   wasm_alloc(len: number): number;
   wasm_dealloc(ptr: number, len: number): void;
@@ -78,6 +80,8 @@ interface WasmExports {
   engine_render_preview(ptr: number, anat: number, em: number, iris: number, org: number, skin: number, cm: number, ps: number, w: number, h: number, zoom: number): void;
   engine_exec_command(ptr: number, utf8: number, len: number): number;
   engine_export_ansi(ptr: number, cm: number): number;
+  engine_export_diff_ansi(ptr: number, cm: number): number;
+  engine_diff_ansi_ptr(ptr: number): number;
   engine_export_text(ptr: number): number;
   engine_pix_w(ptr: number): number;
   engine_pix_h(ptr: number): number;
@@ -116,12 +120,42 @@ interface WasmExports {
   engine_set_preview_emotion(ptr: number, emotion: number, intensity: number): void;
   engine_clear_preview_emotion(ptr: number): void;
   engine_render_static(ptr: number, cols: number, rows: number, w: number, h: number, cw: number, ch: number, zoom: number, time: number): void;
+  engine_version_ptr(): number;
+  engine_version_len(): number;
 }
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8');
+const INITIAL_STR_SCRATCH = 4096;
+const MAX_COMMAND_BYTES = 8192;
 
+function decodeBase64(b64: string): Uint8Array<ArrayBuffer> {
+  if (typeof atob === 'function') {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(new ArrayBuffer(bin.length));
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return bytes;
+  }
+  const nodeBuf = Buffer.from(b64, 'base64');
+  const bytes = new Uint8Array(new ArrayBuffer(nodeBuf.length));
+  bytes.set(nodeBuf);
+  return bytes;
+}
 
+/**
+ * Encodes UTF-8 without exceeding `maxBytes` and never slicing mid-codepoint.
+ */
+export function encodeUtf8Bounded(text: string, maxBytes: number): Uint8Array {
+  const full = encoder.encode(text);
+  if (full.length <= maxBytes) return full;
+  let end = maxBytes;
+  while (end > 0 && (full[end] & 0xc0) === 0x80) {
+    end--;
+  }
+  return full.subarray(0, end);
+}
 
 function hexToRgb(hex: string): [number, number, number] {
   const m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(hex);
@@ -132,20 +166,31 @@ function hexToRgb(hex: string): [number, number, number] {
 let cachedModulePromise: Promise<WebAssembly.Module> | null = null;
 function loadWasmModule(): Promise<WebAssembly.Module> {
   if (!cachedModulePromise) {
-    cachedModulePromise = fetch('/wasm/uncanny_eye_unified.wasm').then(async (res) => {
-      if (!res.ok) throw new Error(`Failed to fetch WASM: ${res.status}`);
-      if (typeof WebAssembly.compileStreaming === 'function') {
-        try {
-          return await WebAssembly.compileStreaming(res.clone());
-        } catch {
-          // fallback if MIME header differs
-        }
-      }
-      const buf = await res.arrayBuffer();
-      return WebAssembly.compile(buf);
-    });
+    const bytes = decodeBase64(WASM_BASE64);
+    cachedModulePromise = WebAssembly.compile(bytes);
   }
   return cachedModulePromise;
+}
+
+export interface WasmMetadata {
+  version: string;
+  byteLength: number;
+  sha256: string;
+  exportCount: number;
+  memoryMb: number;
+}
+
+export interface BenchmarkScenarioResult {
+  scenario: string;
+  resolution: string;
+  avgMs: number;
+  p50Ms: number;
+  p95Ms: number;
+  rendererFps: number;
+  displayFps: number;
+  nsPerPx: number;
+  hit180Pct: number;
+  memoryMb: number;
 }
 
 export type EyeListener = (ev: { type: 'config'; config: EyeConfig } | { type: 'log'; logs: LogEntry[] }) => void;
@@ -157,8 +202,15 @@ export interface CommandOutcome {
 }
 
 /**
- * Thin JS/TS bridge around the real `uncanny-eye-wasm` Rust engine.
- * Contains zero simulation, geometry, or shading logic.
+ * Thin, strict TypeScript bridge around `uncanny-eye-wasm` (v4.2.0-final).
+ * Zero simulation, geometry, or shading logic runs in JS/TS.
+ *
+ * Fixes integrated:
+ * - Embedded verified single-file WASM binary (zero missing `/wasm/*.wasm` 404).
+ * - Growable bounds-checked `strScratch` buffer (4096B+) for UTF-8 Cyrillic commands & custom glyphs.
+ * - Optional REST client (`POST /api/presets`, `POST /api/skins`) with offline `localStorage` fallback.
+ * - Cached typed-array views keyed on `memory.buffer` (zero per-frame `Float32Array` allocations).
+ * - Single shared engine preview renderer (zero leaked thumbnail WASM handles).
  */
 export class EyeController {
   private w: WasmExports;
@@ -166,6 +218,12 @@ export class EyeController {
   private cfgScratch: number;
   private paramScratch: number;
   private strScratch: number;
+  private strScratchCap = INITIAL_STR_SCRATCH;
+  private lastMemBuf: ArrayBufferLike | null = null;
+  private cfgViewCache: Float32Array | null = null;
+  private paramViewCache: Float32Array | null = null;
+  private telemViewCache: Float32Array | null = null;
+
   private config: EyeConfig;
   private preview: Partial<EyeConfig> | null = null;
   private lastRenderModeBeforePixel: RenderModeId = 'ascii';
@@ -180,6 +238,8 @@ export class EyeController {
   private userPresets: EyePreset[];
   private customSkins: CustomSkinPreset[];
   private saveTimer: number | null = null;
+  readonly apiClient: PresetApiClient;
+
   private telemetry: EyeTelemetry = {
     fps: 60,
     frameMs: 0,
@@ -199,8 +259,9 @@ export class EyeController {
     activity: 'инициализация Rust/WASM',
   };
 
-  private constructor(exports: WasmExports, initial?: EyeConfig) {
+  constructor(exports: WasmExports, initial?: EyeConfig, apiClient?: PresetApiClient) {
     this.w = exports;
+    this.apiClient = apiClient ?? new PresetApiClient({ baseUrl: loadSavedApiBaseUrl() });
     this.config = initial ? sanitizeConfig(initial) : sanitizeConfig(DEFAULT_CONFIG);
     if (this.config.renderMode !== 'pixel') this.lastRenderModeBeforePixel = this.config.renderMode;
     this.userPresets = loadUserPresets();
@@ -208,23 +269,93 @@ export class EyeController {
     this.ptr = this.w.engine_new(this.config.seed);
     this.cfgScratch = this.w.wasm_alloc(64 * 4);
     this.paramScratch = this.w.wasm_alloc(24 * 4);
-    this.strScratch = this.w.wasm_alloc(1024);
+    this.strScratch = this.w.wasm_alloc(this.strScratchCap);
     this.pushConfigToWasm(true);
-    this.log('Rust/WASM ядро uncanny-eye-core v4.1 (Unified 180 Hz) готово. Введите help для списка команд.', 'system');
+    this.log(
+      `Rust/WASM uncanny-eye-core v${this.getEngineVersion()} (${(WASM_BYTE_LENGTH / 1024).toFixed(1)} KB, ${WASM_EXPORT_COUNT} exports). Введите help.`,
+      'system',
+    );
   }
 
-  static async create(initial?: EyeConfig): Promise<EyeController> {
+  static async create(initial?: EyeConfig, apiClient?: PresetApiClient): Promise<EyeController> {
     const mod = await loadWasmModule();
     const inst = await WebAssembly.instantiate(mod);
-    return new EyeController(inst.exports as unknown as WasmExports, initial);
+    return new EyeController(inst.exports as unknown as WasmExports, initial, apiClient);
   }
 
   dispose() {
-    if (this.saveTimer !== null) window.clearTimeout(this.saveTimer);
+    if (this.saveTimer !== null && typeof window !== 'undefined') window.clearTimeout(this.saveTimer);
     this.w.wasm_dealloc(this.cfgScratch, 64 * 4);
     this.w.wasm_dealloc(this.paramScratch, 24 * 4);
-    this.w.wasm_dealloc(this.strScratch, 1024);
+    this.w.wasm_dealloc(this.strScratch, this.strScratchCap);
     this.w.engine_free(this.ptr);
+    this.cfgViewCache = null;
+    this.paramViewCache = null;
+    this.telemViewCache = null;
+    this.lastMemBuf = null;
+  }
+
+  private ensureViews() {
+    if (this.lastMemBuf !== this.w.memory.buffer) {
+      this.lastMemBuf = this.w.memory.buffer;
+      this.cfgViewCache = new Float32Array(this.lastMemBuf, this.cfgScratch, 64);
+      this.paramViewCache = new Float32Array(this.lastMemBuf, this.paramScratch, 24);
+      this.telemViewCache = new Float32Array(this.lastMemBuf, this.w.engine_telemetry_ptr(this.ptr), 16);
+    }
+  }
+
+  private ensureStrScratch(minBytes: number): number {
+    if (minBytes > this.strScratchCap) {
+      const nextCap = Math.max(minBytes, this.strScratchCap * 2);
+      const nextPtr = this.w.wasm_alloc(nextCap);
+      if (nextPtr !== 0) {
+        this.w.wasm_dealloc(this.strScratch, this.strScratchCap);
+        this.strScratch = nextPtr;
+        this.strScratchCap = nextCap;
+        this.lastMemBuf = null;
+      }
+    }
+    return this.strScratch;
+  }
+
+  private writeStrToScratch(bytes: Uint8Array): number {
+    const safeBytes = bytes.length > this.strScratchCap ? bytes.subarray(0, this.strScratchCap) : bytes;
+    const ptr = this.ensureStrScratch(safeBytes.length);
+    const len = Math.min(safeBytes.length, this.strScratchCap);
+    new Uint8Array(this.w.memory.buffer, ptr, len).set(safeBytes.subarray(0, len));
+    return len;
+  }
+
+  getEngineVersion(): string {
+    const p = this.w.engine_version_ptr();
+    const l = this.w.engine_version_len();
+    return decoder.decode(new Uint8Array(this.w.memory.buffer, p, l));
+  }
+
+  getWasmMeta(): WasmMetadata {
+    return {
+      version: this.getEngineVersion(),
+      byteLength: WASM_BYTE_LENGTH,
+      sha256: WASM_SHA256,
+      exportCount: WASM_EXPORT_COUNT,
+      memoryMb: this.getWasmMemoryMb(),
+    };
+  }
+
+  setApiBaseUrl(url: string) {
+    this.apiClient.setBaseUrl(url);
+    this.log(
+      url.trim() ? `Синхронизация пресетов включена: ${this.apiClient.getBaseUrl()}` : 'Режим офлайн: пресеты хранятся только в localStorage.',
+      'system',
+    );
+  }
+
+  async syncFromServer(): Promise<{ presets: number; skins: number } | null> {
+    if (!this.apiClient.enabled) return null;
+    const [presets, skins] = await Promise.all([this.apiClient.listPresets(), this.apiClient.listSkins()]);
+    if (presets) this.hydrateServerPresets(presets);
+    if (skins) this.hydrateServerSkins(skins);
+    return { presets: presets?.length ?? 0, skins: skins?.length ?? 0 };
   }
 
   subscribe(fn: EyeListener): () => void {
@@ -235,8 +366,10 @@ export class EyeController {
   private emitConfig() {
     this.dirty = true;
     for (const fn of this.listeners) fn({ type: 'config', config: this.config });
-    if (this.saveTimer !== null) window.clearTimeout(this.saveTimer);
-    this.saveTimer = window.setTimeout(() => saveConfig(this.config), 220);
+    if (typeof window !== 'undefined') {
+      if (this.saveTimer !== null) window.clearTimeout(this.saveTimer);
+      this.saveTimer = window.setTimeout(() => saveConfig(this.config), 220);
+    }
   }
 
   log(text: string, kind: LogKind = 'system') {
@@ -409,7 +542,6 @@ export class EyeController {
     this.setConfig({ heart: { ...DEFAULT_HEART_CONFIG } });
   }
 
-  // Presets
   getUserPresets(): EyePreset[] {
     return this.userPresets;
   }
@@ -463,15 +595,14 @@ export class EyeController {
     };
     this.userPresets = [created, ...this.userPresets].slice(0, 40);
     saveUserPresets(this.userPresets);
+    void this.apiClient.createPreset(created);
     return created;
   }
 
   deletePreset(id: string): EyePreset[] {
     this.userPresets = this.userPresets.filter((p) => p.id !== id);
     saveUserPresets(this.userPresets);
-    if (typeof fetch !== 'undefined') {
-      fetch(`/api/presets/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
-    }
+    void this.apiClient.deletePreset(id);
     return this.userPresets;
   }
 
@@ -491,9 +622,9 @@ export class EyeController {
         };
         this.userPresets = [created, ...this.userPresets].slice(0, 40);
         saveUserPresets(this.userPresets);
+        void this.apiClient.createPreset(created);
         return created;
       }
-      // Also support importing a raw exported EyeConfig JSON directly
       const sanitized = sanitizeConfig(parsed);
       this.config = sanitized;
       this.emitConfig();
@@ -503,7 +634,6 @@ export class EyeController {
     }
   }
 
-  // Custom skin presets
   getCustomSkins(): CustomSkinPreset[] {
     return this.customSkins;
   }
@@ -519,13 +649,7 @@ export class EyeController {
     };
     this.customSkins = [item, ...this.customSkins].slice(0, 24);
     saveCustomSkins(this.customSkins);
-    if (typeof fetch !== 'undefined') {
-      fetch('/api/skins', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(item),
-      }).catch(() => {});
-    }
+    void this.apiClient.createSkin(item);
     return this.customSkins;
   }
 
@@ -539,13 +663,10 @@ export class EyeController {
   deleteCustomSkin(id: string): CustomSkinPreset[] {
     this.customSkins = this.customSkins.filter((s) => s.id !== id);
     saveCustomSkins(this.customSkins);
-    if (typeof fetch !== 'undefined') {
-      fetch(`/api/skins/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
-    }
+    void this.apiClient.deleteSkin(id);
     return this.customSkins;
   }
 
-  // Real-time actions forwarded directly to Rust WASM
   noticePointer(nx: number, ny: number) {
     this.w.engine_notice_pointer(this.ptr, nx, ny);
   }
@@ -594,8 +715,9 @@ export class EyeController {
   private pushConfigToWasm(force = false) {
     if (!this.dirty && !force) return;
     this.dirty = false;
+    this.ensureViews();
+    const f = this.cfgViewCache!;
     const c = this.getEffectiveConfig();
-    const f = new Float32Array(this.w.memory.buffer, this.cfgScratch, 64);
     const [hr, hg, hb] = hexToRgb(c.heart.color);
     f[0] = ANATOMY_INDEX[c.anatomy];
     f[1] = EMOTION_INDEX[c.emotion];
@@ -655,9 +777,9 @@ export class EyeController {
     f[55] = this.nearFocus;
     this.w.engine_apply_config(this.ptr, this.cfgScratch, 64);
 
+    const pf = this.paramViewCache!;
     for (const id of ['entity', 'masculine', 'feminine'] as AnatomyId[]) {
       const p = c.anatomyParams[id];
-      const pf = new Float32Array(this.w.memory.buffer, this.paramScratch, 24);
       pf[0] = p.eyeWidth;
       pf[1] = p.eyeHeight;
       pf[2] = p.canthalTilt;
@@ -684,9 +806,9 @@ export class EyeController {
 
     if (c.customGlyphs !== this.lastGlyphs || force) {
       this.lastGlyphs = c.customGlyphs;
-      const bytes = encoder.encode(c.customGlyphs.slice(0, 200));
-      new Uint8Array(this.w.memory.buffer, this.strScratch, bytes.length).set(bytes);
-      this.w.engine_set_custom_glyphs(this.ptr, this.strScratch, bytes.length);
+      const bytes = encodeUtf8Bounded(c.customGlyphs.slice(0, 200), MAX_COMMAND_BYTES);
+      const written = this.writeStrToScratch(bytes);
+      this.w.engine_set_custom_glyphs(this.ptr, this.strScratch, written);
     }
   }
 
@@ -762,25 +884,17 @@ export class EyeController {
 
   hydrateServerPresets(presets: EyePreset[]) {
     this.userPresets = presets;
+    saveUserPresets(presets);
     for (const fn of this.listeners) fn({ type: 'config', config: this.config });
   }
 
   hydrateServerSkins(skins: CustomSkinPreset[]) {
     this.customSkins = skins;
+    saveCustomSkins(skins);
     for (const fn of this.listeners) fn({ type: 'config', config: this.config });
   }
 
-  runLiveBenchmark(displayHz: number): Array<{
-    scenario: string;
-    resolution: string;
-    avgMs: number;
-    p50Ms: number;
-    p95Ms: number;
-    rendererFps: number;
-    displayFps: number;
-    nsPerPx: number;
-    memoryMb: number;
-  }> {
+  runLiveBenchmark(displayHz: number): BenchmarkScenarioResult[] {
     const saved = structuredClone(this.config);
     const cases: Array<{ name: string; anat: AnatomyId; mode: RenderModeId; cols: number; rows: number; cw: number; ch: number; iris: string; skin: string; emo: EmotionId }> = [
       { name: 'masc_ascii_160x52', anat: 'masculine', mode: 'ascii', cols: 160, rows: 52, cw: 6, ch: 12, iris: 'steel', skin: 'porcelain', emo: 'neutral' },
@@ -793,7 +907,7 @@ export class EyeController {
       { name: 'fem_pixel_320x180', anat: 'feminine', mode: 'pixel', cols: 320, rows: 90, cw: 4, ch: 8, iris: 'cerulean-aria', skin: 'ivory-rose', emo: 'neutral' },
       { name: 'entity_pixel_320x180', anat: 'entity', mode: 'pixel', cols: 320, rows: 90, cw: 4, ch: 8, iris: 'ochre', skin: 'porcelain', emo: 'neutral' },
     ];
-    const out = [];
+    const out: BenchmarkScenarioResult[] = [];
     for (const c of cases) {
       this.config = { ...saved, anatomy: c.anat, renderMode: c.mode, pixelMode: 'halfblock', iris: c.iris, skin: c.skin, emotion: c.emo, intensity: 1.0 };
       this.w.engine_set_quality_scale(this.ptr, 1.0);
@@ -811,6 +925,7 @@ export class EyeController {
       const avgMs = times.reduce((a, b) => a + b, 0) / times.length;
       const p50Ms = times[Math.floor(times.length * 0.5)];
       const p95Ms = times[Math.min(times.length - 1, Math.floor(times.length * 0.95))];
+      const hit180Pct = Math.round((times.filter((v) => v <= 5.556).length / times.length) * 100);
       const rw = c.mode === 'pixel' ? this.w.engine_pix_w(this.ptr) : this.w.engine_cols(this.ptr);
       const rh = c.mode === 'pixel' ? this.w.engine_pix_h(this.ptr) : this.w.engine_rows(this.ptr);
       out.push({
@@ -822,6 +937,7 @@ export class EyeController {
         rendererFps: 1000 / Math.max(0.05, avgMs),
         displayFps: displayHz,
         nsPerPx: (avgMs * 1_000_000) / Math.max(1, rw * rh),
+        hit180Pct,
         memoryMb: this.getWasmMemoryMb(),
       });
     }
@@ -831,7 +947,8 @@ export class EyeController {
   }
 
   readCenter(): [number, number] {
-    const t = new Float32Array(this.w.memory.buffer, this.w.engine_telemetry_ptr(this.ptr), 16);
+    this.ensureViews();
+    const t = this.telemViewCache!;
     return [t[14], t[15]];
   }
 
@@ -871,8 +988,15 @@ export class EyeController {
     return { w: pw, h: ph, rgba: copy };
   }
 
-  refreshTelemetry(fps: number, frameMs: number, cols: number, rows: number, extra?: { renderFps?: number; p95Ms?: number; qualityScale?: number; usedAtlas?: boolean }): EyeTelemetry {
-    const t = new Float32Array(this.w.memory.buffer, this.w.engine_telemetry_ptr(this.ptr), 16);
+  refreshTelemetry(
+    fps: number,
+    frameMs: number,
+    cols: number,
+    rows: number,
+    extra?: { renderFps?: number; p95Ms?: number; qualityScale?: number; usedAtlas?: boolean },
+  ): EyeTelemetry {
+    this.ensureViews();
+    const t = this.telemViewCache!;
     const ap = this.w.engine_activity_ptr(this.ptr);
     const al = this.w.engine_activity_len(this.ptr);
     const activity = decoder.decode(new Uint8Array(this.w.memory.buffer, ap, al));
@@ -912,6 +1036,12 @@ export class EyeController {
     return decoder.decode(new Uint8Array(this.w.memory.buffer, ptr, len));
   }
 
+  exportDiffANSI(mode?: ColorModeId): string {
+    const len = this.w.engine_export_diff_ansi(this.ptr, COLOR_INDEX[mode ?? this.config.colorMode]);
+    const ptr = this.w.engine_diff_ansi_ptr(this.ptr);
+    return decoder.decode(new Uint8Array(this.w.memory.buffer, ptr, len));
+  }
+
   exportText(): string {
     const len = this.w.engine_export_text(this.ptr);
     const ptr = this.w.engine_text_ptr(this.ptr);
@@ -923,7 +1053,6 @@ export class EyeController {
     if (!trimmed) return { ok: true, message: '', action: '' };
     this.log(trimmed, 'input');
 
-    // Sync config mutations parsed in TS-friendly commands first so React state stays authoritative
     const parts = trimmed.split(/\s+/);
     const cmd = parts[0].toLowerCase();
     const arg = parts.slice(1).join(' ').toLowerCase();
@@ -933,7 +1062,7 @@ export class EyeController {
       const em = parts[1].toLowerCase() as EmotionId;
       if (em in EMOTIONS) {
         const iv = parts[2] ? parseFloat(parts[2]) : undefined;
-        this.setEmotion(em, Number.isFinite(iv) ? { intensity: iv! > 1 ? iv! / 100 : iv } : undefined);
+        this.setEmotion(em, { intensity: iv !== undefined && Number.isFinite(iv) ? (iv > 1 ? iv / 100 : iv) : undefined });
       }
     } else if (cmd === 'intensity' && parts[1]) {
       const iv = parseFloat(parts[1]);
@@ -980,9 +1109,9 @@ export class EyeController {
     }
 
     this.pushConfigToWasm();
-    const bytes = encoder.encode(trimmed.slice(0, 900));
-    new Uint8Array(this.w.memory.buffer, this.strScratch, bytes.length).set(bytes);
-    const ok = this.w.engine_exec_command(this.ptr, this.strScratch, bytes.length) !== 0;
+    const bytes = encodeUtf8Bounded(trimmed, MAX_COMMAND_BYTES);
+    const written = this.writeStrToScratch(bytes);
+    const ok = this.w.engine_exec_command(this.ptr, this.strScratch, written) !== 0;
     const msg = decoder.decode(
       new Uint8Array(this.w.memory.buffer, this.w.engine_cmd_msg_ptr(this.ptr), this.w.engine_cmd_msg_len(this.ptr)),
     );
@@ -993,10 +1122,10 @@ export class EyeController {
     return { ok, message: msg, action };
   }
 
-  /** Attaches `window.__UNCANNY_EYE__` v4.0 (backwards compatible with v3.0) + iframe `postMessage`. */
+  /** Attaches `window.__UNCANNY_EYE__` v4.2 + iframe `postMessage` bridge. */
   attachAgentBridge(): () => void {
     const api = {
-      version: '4.0-rust-wasm',
+      version: '4.2.0-final',
       engine: 'uncanny-eye-core (Rust -> wasm32-unknown-unknown)',
       setAnatomy: (anatomy: AnatomyId, opts?: { applyLook?: boolean }) => this.setAnatomy(anatomy, opts),
       setAnatomyParams: (partial: Partial<AnatomyParams>, anatomy?: AnatomyId) => this.setAnatomyParams(partial, anatomy),
@@ -1005,6 +1134,8 @@ export class EyeController {
       savePreset: (name: string) => this.savePreset(name),
       deletePreset: (id: string) => this.deletePreset(id),
       listPresets: () => this.listPresets(),
+      setApiBaseUrl: (url: string) => this.setApiBaseUrl(url),
+      syncFromServer: () => this.syncFromServer(),
       setEmotion: (emotion: EmotionId, intensity?: number) => this.setEmotion(emotion, { intensity }),
       setIntensity: (intensity: number) => this.setIntensity(intensity),
       pulseEmotion: (emotion: EmotionId, strength?: number, decaySec?: number) => this.pulseEmotion(emotion, strength, decaySec),
@@ -1043,7 +1174,10 @@ export class EyeController {
       setConfig: (partial: Partial<EyeConfig>) => this.setConfig(partial),
       getConfig: () => this.getConfig(),
       getTelemetry: () => this.getTelemetry(),
+      getWasmMeta: () => this.getWasmMeta(),
+      runLiveBenchmark: (displayHz?: number) => this.runLiveBenchmark(displayHz ?? 60),
       exportANSI: (mode?: ColorModeId) => this.exportANSI(mode),
+      exportDiffANSI: (mode?: ColorModeId) => this.exportDiffANSI(mode),
       exportText: () => this.exportText(),
       command: (text: string) => this.executeCommand(text),
       reset: () => this.reset(),
@@ -1056,6 +1190,10 @@ export class EyeController {
       organisms: Object.keys(ORGANISMS),
       skins: Object.keys(SKINS),
     };
+
+    if (typeof window === 'undefined') {
+      return () => {};
+    }
 
     (window as unknown as Record<string, unknown>).__UNCANNY_EYE__ = api;
 

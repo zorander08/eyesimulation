@@ -1,4 +1,4 @@
-export * from './types';
 export * from './catalog';
-export * from './controller';
-export { loadWasmExports, getSharedThumbnailHandle, WasmEyeHandle } from './wasmEngine';
+export * from './storage';
+export * from './types';
+export * from './wasmBridge';

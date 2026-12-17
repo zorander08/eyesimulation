@@ -19,3 +19,5 @@ pub use types::{
     AnatomyId, BehaviorModeId, CellFillMode, CellRegion, ColorModeId, EmotionId, EyePose,
     PixelSubMode, PupilShapeMode, RenderModeId, RenderView, Rgb, TearDrop,
 };
+
+pub const ENGINE_VERSION: &str = "4.2.0-final";

@@ -1,0 +1,378 @@
+{
+  "generatedAt": "2026-12-17T17:32:07.940Z",
+  "node": "v20.20.2",
+  "engine": {
+    "version": "4.2.0",
+    "sha256": "a90860916941c6857b62503a1e2e946483e0cd4791c99641fbedfdcdc020dd8a",
+    "bytes": 358116
+  },
+  "baseline": {
+    "label": "baseline /tmp/baseline-v41.wasm",
+    "sha256": "e155d36b15537a14260195e26bc25b94f2ebfd44d7dae0bb64dd672212383bf5",
+    "bytes": 358249
+  },
+  "method": {
+    "framesPerScenario": 120,
+    "warmupFrames": 10,
+    "timing": "performance.now() around engine_render_static(); one static frame per sample; no Canvas2D blit",
+    "timeStep": "simulation time advances 5.5 ms per measured frame",
+    "psnr": "PSNR (dB) over RGB channels of the last rendered pixel frame vs the optional baseline; \"inf\" means identical frames"
+  },
+  "scenarios": [
+    {
+      "name": "entity_ascii_160x52",
+      "grid": "160×52",
+      "mode": "ascii",
+      "measuredW": 160,
+      "measuredH": 52,
+      "commands": [
+        "anatomy entity",
+        "emotion neutral",
+        "style extended",
+        "color truecolor",
+        "fill veil"
+      ],
+      "after": {
+        "avgMs": 3.226,
+        "p50Ms": 3.177,
+        "p95Ms": 3.382,
+        "minMs": 3.113,
+        "maxMs": 4.303,
+        "rendererFps": 310,
+        "nsPerPixel": null,
+        "wasmMemoryMb": 1.63
+      },
+      "before": {
+        "avgMs": 3.272,
+        "p50Ms": 3.196,
+        "p95Ms": 3.764,
+        "minMs": 3.101,
+        "maxMs": 5.165,
+        "rendererFps": 305.6,
+        "nsPerPixel": null,
+        "wasmMemoryMb": 1.63
+      },
+      "psnrDb": null
+    },
+    {
+      "name": "masculine_ascii_160x52",
+      "grid": "160×52",
+      "mode": "ascii",
+      "measuredW": 160,
+      "measuredH": 52,
+      "commands": [
+        "anatomy masculine",
+        "emotion neutral",
+        "style ascii",
+        "color truecolor",
+        "fill veil"
+      ],
+      "after": {
+        "avgMs": 2.032,
+        "p50Ms": 2.012,
+        "p95Ms": 2.155,
+        "minMs": 1.974,
+        "maxMs": 2.324,
+        "rendererFps": 492.1,
+        "nsPerPixel": null,
+        "wasmMemoryMb": 1.63
+      },
+      "before": {
+        "avgMs": 2.025,
+        "p50Ms": 2.004,
+        "p95Ms": 2.112,
+        "minMs": 1.959,
+        "maxMs": 2.614,
+        "rendererFps": 493.8,
+        "nsPerPixel": null,
+        "wasmMemoryMb": 1.63
+      },
+      "psnrDb": null
+    },
+    {
+      "name": "feminine_ascii_160x52",
+      "grid": "160×52",
+      "mode": "ascii",
+      "measuredW": 160,
+      "measuredH": 52,
+      "commands": [
+        "anatomy feminine",
+        "emotion neutral",
+        "style dense",
+        "color truecolor",
+        "fill veil"
+      ],
+      "after": {
+        "avgMs": 2.808,
+        "p50Ms": 2.708,
+        "p95Ms": 3.213,
+        "minMs": 2.638,
+        "maxMs": 5.107,
+        "rendererFps": 356.1,
+        "nsPerPixel": null,
+        "wasmMemoryMb": 1.63
+      },
+      "before": {
+        "avgMs": 2.715,
+        "p50Ms": 2.698,
+        "p95Ms": 2.844,
+        "minMs": 2.621,
+        "maxMs": 3.122,
+        "rendererFps": 368.3,
+        "nsPerPixel": null,
+        "wasmMemoryMb": 1.63
+      },
+      "psnrDb": null
+    },
+    {
+      "name": "feminine_ascii_200x65_heart",
+      "grid": "200×65",
+      "mode": "ascii",
+      "measuredW": 200,
+      "measuredH": 65,
+      "commands": [
+        "anatomy feminine",
+        "emotion strongly-in-love 1.0",
+        "style extended",
+        "color truecolor",
+        "heart on",
+        "heart size 0.62"
+      ],
+      "after": {
+        "avgMs": 3.696,
+        "p50Ms": 3.674,
+        "p95Ms": 3.834,
+        "minMs": 3.619,
+        "maxMs": 4.207,
+        "rendererFps": 270.6,
+        "nsPerPixel": null,
+        "wasmMemoryMb": 1.81
+      },
+      "before": {
+        "avgMs": 4.417,
+        "p50Ms": 3.915,
+        "p95Ms": 6.177,
+        "minMs": 3.63,
+        "maxMs": 6.999,
+        "rendererFps": 226.4,
+        "nsPerPixel": null,
+        "wasmMemoryMb": 1.81
+      },
+      "psnrDb": null
+    },
+    {
+      "name": "masculine_pixel_640x360",
+      "grid": "160×45",
+      "mode": "pixel",
+      "measuredW": 160,
+      "measuredH": 90,
+      "commands": [
+        "anatomy masculine",
+        "emotion neutral",
+        "style pixel",
+        "pixel halfblock",
+        "color truecolor"
+      ],
+      "after": {
+        "avgMs": 3.147,
+        "p50Ms": 2.851,
+        "p95Ms": 4.108,
+        "minMs": 2.759,
+        "maxMs": 4.648,
+        "rendererFps": 317.8,
+        "nsPerPixel": 218.52,
+        "wasmMemoryMb": 1.81
+      },
+      "before": {
+        "avgMs": 3.077,
+        "p50Ms": 2.833,
+        "p95Ms": 4.009,
+        "minMs": 2.748,
+        "maxMs": 4.315,
+        "rendererFps": 324.9,
+        "nsPerPixel": 213.71,
+        "wasmMemoryMb": 1.81
+      },
+      "psnrDb": "inf"
+    },
+    {
+      "name": "feminine_pixel_640x360_rage",
+      "grid": "160×45",
+      "mode": "pixel",
+      "measuredW": 160,
+      "measuredH": 90,
+      "commands": [
+        "anatomy feminine",
+        "emotion rage 1.0",
+        "style pixel",
+        "pixel halfblock",
+        "color truecolor",
+        "pupil slit"
+      ],
+      "after": {
+        "avgMs": 4.81,
+        "p50Ms": 4.435,
+        "p95Ms": 6.72,
+        "minMs": 4.27,
+        "maxMs": 6.926,
+        "rendererFps": 207.9,
+        "nsPerPixel": 334.03,
+        "wasmMemoryMb": 1.81
+      },
+      "before": {
+        "avgMs": 5.024,
+        "p50Ms": 4.82,
+        "p95Ms": 6.247,
+        "minMs": 4.319,
+        "maxMs": 6.749,
+        "rendererFps": 199.1,
+        "nsPerPixel": 348.86,
+        "wasmMemoryMb": 1.81
+      },
+      "psnrDb": "inf"
+    },
+    {
+      "name": "feminine_pixel_640x360_heart",
+      "grid": "160×45",
+      "mode": "pixel",
+      "measuredW": 160,
+      "measuredH": 90,
+      "commands": [
+        "anatomy feminine",
+        "emotion strongly-in-love 1.0",
+        "style pixel",
+        "pixel halfblock",
+        "color truecolor",
+        "heart on",
+        "heart size 0.62"
+      ],
+      "after": {
+        "avgMs": 4.381,
+        "p50Ms": 4.054,
+        "p95Ms": 6.05,
+        "minMs": 3.957,
+        "maxMs": 6.242,
+        "rendererFps": 228.2,
+        "nsPerPixel": 304.26,
+        "wasmMemoryMb": 1.81
+      },
+      "before": {
+        "avgMs": 4.551,
+        "p50Ms": 4.059,
+        "p95Ms": 5.908,
+        "minMs": 3.932,
+        "maxMs": 6.005,
+        "rendererFps": 219.7,
+        "nsPerPixel": 316.04,
+        "wasmMemoryMb": 1.81
+      },
+      "psnrDb": "inf"
+    },
+    {
+      "name": "entity_pixel_640x360_hunt",
+      "grid": "160×45",
+      "mode": "pixel",
+      "measuredW": 160,
+      "measuredH": 90,
+      "commands": [
+        "anatomy entity",
+        "emotion hunt 1.0",
+        "style pixel",
+        "pixel halfblock",
+        "color truecolor",
+        "pupil slit"
+      ],
+      "after": {
+        "avgMs": 4.496,
+        "p50Ms": 4.435,
+        "p95Ms": 4.676,
+        "minMs": 4.348,
+        "maxMs": 7.472,
+        "rendererFps": 222.4,
+        "nsPerPixel": 312.24,
+        "wasmMemoryMb": 1.81
+      },
+      "before": {
+        "avgMs": 4.396,
+        "p50Ms": 4.373,
+        "p95Ms": 4.477,
+        "minMs": 4.329,
+        "maxMs": 5.081,
+        "rendererFps": 227.5,
+        "nsPerPixel": 305.29,
+        "wasmMemoryMb": 1.81
+      },
+      "psnrDb": "inf"
+    },
+    {
+      "name": "feminine_pixel_960x520",
+      "grid": "240×65",
+      "mode": "pixel",
+      "measuredW": 240,
+      "measuredH": 130,
+      "commands": [
+        "anatomy feminine",
+        "emotion neutral",
+        "style pixel",
+        "pixel halfblock",
+        "color truecolor"
+      ],
+      "after": {
+        "avgMs": 8.333,
+        "p50Ms": 8,
+        "p95Ms": 10.209,
+        "minMs": 7.819,
+        "maxMs": 13.39,
+        "rendererFps": 120,
+        "nsPerPixel": 267.08,
+        "wasmMemoryMb": 2.5
+      },
+      "before": {
+        "avgMs": 7.942,
+        "p50Ms": 7.908,
+        "p95Ms": 8.139,
+        "minMs": 7.822,
+        "maxMs": 8.286,
+        "rendererFps": 125.9,
+        "nsPerPixel": 254.56,
+        "wasmMemoryMb": 2.5
+      },
+      "psnrDb": "inf"
+    },
+    {
+      "name": "entity_pixel_640x360_hd",
+      "grid": "160×45",
+      "mode": "pixel",
+      "measuredW": 355,
+      "measuredH": 200,
+      "commands": [
+        "anatomy entity",
+        "emotion neutral",
+        "style pixel",
+        "pixel hd",
+        "color truecolor"
+      ],
+      "after": {
+        "avgMs": 27.181,
+        "p50Ms": 26.455,
+        "p95Ms": 30.17,
+        "minMs": 26.103,
+        "maxMs": 37.776,
+        "rendererFps": 36.8,
+        "nsPerPixel": 382.83,
+        "wasmMemoryMb": 4.06
+      },
+      "before": {
+        "avgMs": 26.808,
+        "p50Ms": 26.533,
+        "p95Ms": 28.149,
+        "minMs": 26.019,
+        "maxMs": 29.52,
+        "rendererFps": 37.3,
+        "nsPerPixel": 377.57,
+        "wasmMemoryMb": 4.06
+      },
+      "psnrDb": "inf"
+    }
+  ]
+}

@@ -1,46 +1,68 @@
-//! Zero-dependency WebAssembly ABI for `uncanny-eye-core`.
-#![allow(clippy::not_unsafe_ptr_arg_deref, clippy::too_many_arguments)]
+//! Zero-dependency C-ABI WebAssembly interface for `uncanny-eye-core`.
 //!
-//! Designed for single-file offline bundles (`vite-plugin-singlefile`):
-//! - Flat `f32` config scratch buffer (1 call per config update, zero JSON parsing).
-//! - Zero-copy typed-array pointers into linear WASM memory for RGBA, ASCII glyphs, FG/BG,
-//!   and telemetry readouts.
+//! Designed for fast, offline single-file bundling with zero `fetch()` calls and
+//! zero per-frame allocations across the JS/WASM boundary.
 
-use uncanny_eye_core::math::clamp;
-use uncanny_eye_core::types::{
-    AnatomyId, BehaviorModeId, CellFillMode, ColorModeId, EmotionId, PixelSubMode, PupilShapeMode,
-    RenderModeId, RenderView,
+#![allow(clippy::missing_safety_doc, clippy::not_unsafe_ptr_arg_deref)]
+
+use std::alloc::{alloc, dealloc, Layout};
+use std::slice;
+
+use uncanny_eye_core::config::{AnatomyParams, EyeConfig, HeartPupilConfig, SkinAdjust};
+use uncanny_eye_core::{
+    AnatomyId, BehaviorModeId, CellFillMode, ColorModeId, EmotionId, EyeEngine, PixelSubMode,
+    PupilShapeMode, RenderModeId, RenderView,
 };
-use uncanny_eye_core::EyeEngine;
 
-const CFG_LEN: usize = 64;
-const TELEM_LEN: usize = 12;
-const MAX_CUSTOM_GLYPHS: usize = 256;
+#[no_mangle]
+pub extern "C" fn wasm_alloc(len: usize) -> *mut u8 {
+    if len == 0 {
+        return std::ptr::null_mut();
+    }
+    let layout = Layout::from_size_align(len, 8).unwrap();
+    unsafe { alloc(layout) }
+}
 
-pub struct WasmEye {
+#[no_mangle]
+pub extern "C" fn wasm_dealloc(ptr: *mut u8, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    let layout = Layout::from_size_align(len, 8).unwrap();
+    unsafe { dealloc(ptr, layout) }
+}
+
+/// Flat telemetry buffer exposed as `[f32; 16]`.
+pub const TELEMETRY_LEN: usize = 16;
+
+pub struct WasmHandle {
     engine: EyeEngine,
-    cfg_buf: [f32; CFG_LEN],
-    glyph_buf: [u32; MAX_CUSTOM_GLYPHS],
-    atlas_cp_buf: Vec<u32>,
-    telem_buf: [f32; TELEM_LEN],
-    export_buf: Vec<u8>,
+    telemetry: [f32; TELEMETRY_LEN],
+    ansi_buf: String,
+    text_buf: String,
+    cmd_buf: String,
+    cmd_action: String,
 }
 
 #[no_mangle]
-pub extern "C" fn eye_create(seed: u32) -> *mut WasmEye {
-    let boxed = Box::new(WasmEye {
-        engine: EyeEngine::new(seed),
-        cfg_buf: [0.0; CFG_LEN],
-        glyph_buf: [b' ' as u32; MAX_CUSTOM_GLYPHS],
-        atlas_cp_buf: Vec::new(),
-        telem_buf: [0.0; TELEM_LEN],
-        export_buf: Vec::new(),
+pub extern "C" fn engine_new(seed: u32) -> *mut WasmHandle {
+    let cfg = EyeConfig {
+        seed,
+        ..EyeConfig::default()
+    };
+    let handle = Box::new(WasmHandle {
+        engine: EyeEngine::new(cfg),
+        telemetry: [0.0; TELEMETRY_LEN],
+        ansi_buf: String::new(),
+        text_buf: String::new(),
+        cmd_buf: String::new(),
+        cmd_action: String::new(),
     });
-    Box::into_raw(boxed)
+    Box::into_raw(handle)
 }
 
 #[no_mangle]
-pub extern "C" fn eye_destroy(ptr: *mut WasmEye) {
+pub extern "C" fn engine_free(ptr: *mut WasmHandle) {
     if !ptr.is_null() {
         unsafe {
             drop(Box::from_raw(ptr));
@@ -48,431 +70,699 @@ pub extern "C" fn eye_destroy(ptr: *mut WasmEye) {
     }
 }
 
+/// Applies the full scalar configuration packed as `f32` array of length `64`.
+/// Using a single flat typed-array transfer avoids dozens of WASM boundary calls per change.
 #[no_mangle]
-pub extern "C" fn eye_cfg_ptr(ptr: *mut WasmEye) -> *mut f32 {
-    unsafe { (*ptr).cfg_buf.as_mut_ptr() }
-}
-
-#[no_mangle]
-pub extern "C" fn eye_glyph_ptr(ptr: *mut WasmEye) -> *mut u32 {
-    unsafe { (*ptr).glyph_buf.as_mut_ptr() }
-}
-
-#[no_mangle]
-pub extern "C" fn eye_telem_ptr(ptr: *mut WasmEye) -> *const f32 {
-    unsafe { (*ptr).telem_buf.as_ptr() }
-}
-
-#[no_mangle]
-pub extern "C" fn eye_commit_custom_glyphs(ptr: *mut WasmEye, len: usize) {
-    let w = unsafe { &mut *ptr };
-    let n = len.min(MAX_CUSTOM_GLYPHS);
-    w.engine.config.custom_glyphs.clear();
-    if n == 0 {
-        w.engine.config.custom_glyphs.push(b' ' as u32);
-    } else {
-        w.engine
-            .config
-            .custom_glyphs
-            .extend_from_slice(&w.glyph_buf[..n]);
+pub extern "C" fn engine_apply_config(ptr: *mut WasmHandle, data: *const f32, len: usize) {
+    if ptr.is_null() || data.is_null() || len < 60 {
+        return;
     }
-}
+    let h = unsafe { &mut *ptr };
+    let f = unsafe { slice::from_raw_parts(data, len) };
+    let c = &mut h.engine.config;
 
-/// Applies the flat `cfg_buf` (64 `f32` slots) into `EyeEngine::config`.
-/// Layout matches `src/eye/wasmEngine.ts` `packConfig`.
-#[no_mangle]
-pub extern "C" fn eye_commit_config(ptr: *mut WasmEye, immediate_emotion: u32) {
-    eye_commit_config_ex(ptr, immediate_emotion, 0);
-}
-
-#[no_mangle]
-pub extern "C" fn eye_commit_config_ex(ptr: *mut WasmEye, immediate_emotion: u32, is_preview: u32) {
-    let w = unsafe { &mut *ptr };
-    let b = w.cfg_buf;
-    let c = &mut w.engine.config;
-    let preview = is_preview != 0;
-
-    let anatomy = AnatomyId::from_u8(b[0] as u8);
-    if c.anatomy != anatomy {
-        c.anatomy = anatomy;
-        w.engine.animation.clear_tears();
+    let is_preview = len > 61 && f[61] > 0.5;
+    let new_anat = AnatomyId::from_u8(f[0] as u8);
+    if new_anat != c.anatomy {
+        c.anatomy = new_anat;
+        h.engine.animation.tears.clear();
     }
-
-    let emotion = EmotionId::from_u8(b[1] as u8);
-    let intensity = clamp(b[2], 0.0, 1.0);
-    c.emotion = emotion;
-    c.intensity = intensity;
-    c.auto_return = b[3] > 0.5;
-    if immediate_emotion != 0 {
-        w.engine
-            .animation
-            .emotions
-            .set_immediate(emotion, intensity);
+    let em = EmotionId::from_u8(f[1] as u8);
+    let inten = f[2];
+    if is_preview {
+        h.engine.animation.emotions.set_preview(Some(em));
+        c.intensity = inten;
     } else {
-        let prev = w.engine.animation.emotions.target;
-        w.engine
-            .animation
-            .emotions
-            .set_with_preview(emotion, Some(intensity), preview);
-        if prev != emotion && !preview {
-            let t = w.engine.animation.time;
-            let cy = w.engine.animation.yaw;
-            let cp = w.engine.animation.pitch;
-            w.engine
-                .animation
-                .behavior
-                .on_emotion_change(t, emotion, cy, cp);
+        h.engine.animation.emotions.set_preview(None);
+        if em != c.emotion {
+            c.emotion = em;
+            c.intensity = inten;
+            if h.engine.animation.emotions.set_emotion(em, Some(inten)) {
+                h.engine.animation.behavior.on_emotion_change(
+                    h.engine.animation.time,
+                    em,
+                    h.engine.animation.yaw,
+                    h.engine.animation.pitch,
+                    &mut h.engine.rng,
+                );
+            }
+        } else if (inten - c.intensity).abs() > 1e-4 {
+            c.intensity = inten;
+            h.engine.animation.emotions.set_intensity(inten);
         }
     }
 
-    let behavior = BehaviorModeId::from_u8(b[4] as u8);
-    if w.engine.config.behavior != behavior {
-        w.engine.config.behavior = behavior;
-        let t = w.engine.animation.time;
-        w.engine.animation.behavior.on_mode_change(t, behavior);
+    c.auto_return = f[3] > 0.5;
+    let beh = BehaviorModeId::from_u8(f[4] as u8);
+    if beh != c.behavior {
+        c.behavior = beh;
+        h.engine
+            .animation
+            .behavior
+            .on_mode_change(h.engine.animation.time, beh);
     }
-
-    let c = &mut w.engine.config;
-    c.render_mode = RenderModeId::from_u8(b[5] as u8);
-    c.custom_glyphs_invert = b[6] > 0.5;
-    c.custom_glyphs_contours = b[7] > 0.5;
-    c.pixel_mode = PixelSubMode::from_u8(b[8] as u8);
-    c.pixel_aa = b[9] > 0.5;
-    c.pixel_dither = b[10] > 0.5;
-    c.pixel_grid = b[11] > 0.5;
-    c.color_mode = ColorModeId::from_u8(b[12] as u8);
-    c.cell_fill = CellFillMode::from_u8(b[13] as u8);
-    c.backdrop_idx = b[14] as u8;
-    c.use_custom_bg = b[15] > 0.5;
-    c.custom_bg = [
-        clamp(b[16], 0.0, 255.0) as u8,
-        clamp(b[17], 0.0, 255.0) as u8,
-        clamp(b[18], 0.0, 255.0) as u8,
-    ];
-
-    c.iris_idx = b[19] as u8;
-    c.organism_idx = b[20] as u8;
-    c.skin_idx = b[21] as u8;
-    c.skin_adjust.hue_shift = b[22];
-    c.skin_adjust.brightness = b[23];
-    c.skin_adjust.saturation = b[24];
-    c.skin_adjust.temperature = b[25];
-    c.skin_adjust.use_custom = b[26] > 0.5;
-    c.skin_adjust.custom_base = [
-        clamp(b[27], 0.0, 255.0) as u8,
-        clamp(b[28], 0.0, 255.0) as u8,
-        clamp(b[29], 0.0, 255.0) as u8,
-    ];
-
-    c.lash_color_idx = b[30] as u8;
-    c.use_custom_lash = b[31] > 0.5;
-    c.custom_lash = [
-        clamp(b[32], 0.0, 255.0) as u8,
-        clamp(b[33], 0.0, 255.0) as u8,
-        clamp(b[34], 0.0, 255.0) as u8,
-    ];
-
-    c.brightness = b[35];
-    c.contrast = b[36];
-    c.saturation = b[37];
-    c.reflections = b[38];
-    c.detail = b[39];
-    c.light = b[40];
-    c.pupil_scale = b[41];
-    c.speed = b[42];
-    c.blink_rate = b[43];
-    c.organicity = b[44];
-    c.smoothness = b[45];
-    c.show_filaments = b[46] > 0.5;
-    c.show_spores = b[47] > 0.5;
-    c.zoom = b[48];
-    c.density = b[49];
-
-    c.love_dilation.max_size = clamp(b[50], 0.45, 0.94);
-    c.love_dilation.intensity = clamp(b[51], 0.0, 1.5);
-
-    c.heart_pupil.enabled = b[52] > 0.5;
-    c.heart_pupil.size = clamp(b[53], 0.24, 0.90);
-    c.heart_pupil.color = [
-        clamp(b[54], 0.0, 255.0) as u8,
-        clamp(b[55], 0.0, 255.0) as u8,
-        clamp(b[56], 0.0, 255.0) as u8,
-    ];
-    c.heart_pupil.intensity = clamp(b[57], 0.0, 1.5);
-    c.heart_pupil.glow_intensity = clamp(b[58], 0.0, 2.0);
-    c.heart_pupil.pulse_speed = clamp(b[59], 0.2, 4.0);
-    c.heart_pupil.pulse_amount = clamp(b[60], 0.0, 0.35);
-
-    c.rage_slit.human_enabled = b[61] > 0.5;
-    c.rage_slit.intensity = clamp(b[62], 0.0, 1.5);
-
-    if immediate_emotion != 0 {
-        w.engine.set_emotion_immediate(emotion, intensity);
-    }
-}
-
-/// Applies the 19 `AnatomyParams` fields for `anatomy_id` from `cfg_buf[0..19]`.
-#[no_mangle]
-pub extern "C" fn eye_commit_anatomy_params(ptr: *mut WasmEye, anatomy_id: u32) {
-    let w = unsafe { &mut *ptr };
-    let b = w.cfg_buf;
-    let idx = AnatomyId::from_u8(anatomy_id as u8) as usize;
-    let p = &mut w.engine.config.anatomy_params[idx];
-    p.eye_width = b[0];
-    p.eye_height = b[1];
-    p.canthal_tilt = b[2];
-    p.hood_depth = b[3];
-    p.crease_height = b[4];
-    p.iris_size = b[5];
-    p.iris_oval = b[6];
-    p.iris_glow = b[7];
-    p.limbus_strength = b[8];
-    p.lash_length = b[9];
-    p.lash_density = b[10];
-    p.lash_curl = b[11];
-    p.eyeliner_weight = b[12];
-    p.brow_visible = b[13] > 0.5;
-    p.brow_arch = b[14];
-    p.brow_thickness = b[15];
-    p.brow_strength = b[16];
-    p.capillaries = b[17];
-    p.pupil_shape = PupilShapeMode::from_u8(b[18] as u8);
-}
-
-#[no_mangle]
-pub extern "C" fn eye_reseed(ptr: *mut WasmEye, seed: u32) {
-    unsafe { (*ptr).engine.reseed(seed) };
-}
-
-#[no_mangle]
-pub extern "C" fn eye_force_open(ptr: *mut WasmEye) {
-    unsafe { (*ptr).engine.animation.force_open() };
-}
-
-#[no_mangle]
-pub extern "C" fn eye_set_paused(ptr: *mut WasmEye, paused: u32) {
-    unsafe { (*ptr).engine.animation.paused = paused != 0 };
-}
-
-#[no_mangle]
-pub extern "C" fn eye_set_near_focus(ptr: *mut WasmEye, v: f32) {
-    unsafe { (*ptr).engine.animation.near_focus = clamp(v, 0.0, 1.0) };
-}
-
-#[no_mangle]
-pub extern "C" fn eye_blink(ptr: *mut WasmEye, depth: f32, slow: f32, double: u32) {
-    let w = unsafe { &mut *ptr };
-    if double != 0 {
-        w.engine.animation.double_blink();
-    } else {
-        w.engine.animation.blink(depth, slow);
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn eye_reboot(ptr: *mut WasmEye) {
-    unsafe { (*ptr).engine.animation.reboot() };
-}
-
-#[no_mangle]
-pub extern "C" fn eye_trigger_tear(ptr: *mut WasmEye) {
-    let w = unsafe { &mut *ptr };
-    let cfg = w.engine.config.clone();
-    w.engine.animation.trigger_tear(&cfg);
-}
-
-#[no_mangle]
-pub extern "C" fn eye_flinch(ptr: *mut WasmEye, amount: f32, arousal: f32) {
-    unsafe { (*ptr).engine.animation.flinch_stimulus(amount, arousal) };
-}
-
-#[no_mangle]
-pub extern "C" fn eye_pulse_emotion(
-    ptr: *mut WasmEye,
-    emotion: u32,
-    strength: f32,
-    decay_sec: f32,
-) {
-    unsafe {
-        (*ptr).engine.animation.emotions.pulse(
-            EmotionId::from_u8(emotion as u8),
-            strength,
-            decay_sec,
-        )
+    c.autonomous = f[5] > 0.5;
+    c.render_mode = RenderModeId::from_u8(f[6] as u8);
+    c.custom_auto_sort = f[7] > 0.5;
+    c.custom_invert = f[8] > 0.5;
+    c.custom_contours = f[9] > 0.5;
+    c.pixel_mode = PixelSubMode::from_u8(f[10] as u8);
+    c.pixel_smoothing = f[11] > 0.5;
+    c.pixel_grid = f[12] > 0.5;
+    c.color_mode = ColorModeId::from_u8(f[13] as u8);
+    c.cell_fill = CellFillMode::from_u8(f[14] as u8);
+    c.backdrop = f[15].max(0.0) as usize;
+    c.iris = f[16].max(0.0) as usize;
+    c.organism = f[17].max(0.0) as usize;
+    c.skin = f[18].max(0.0) as usize;
+    c.skin_adjust = SkinAdjust {
+        hue: f[19],
+        brightness: f[20],
+        saturation: f[21],
+        temperature: f[22],
     };
+    c.lash_color = f[23].max(0.0) as usize;
+    c.use_custom_lash_color = f[24] > 0.5;
+
+    c.brightness = f[25];
+    c.contrast = f[26];
+    c.saturation = f[27];
+    c.reflections = f[28];
+    c.detail = f[29];
+    c.light = f[30];
+    c.pupil_scale = f[31];
+    c.rage_slit_strength = f[32];
+    c.love_dilation_max = f[33];
+    c.love_dilation_strength = f[34];
+
+    c.heart = HeartPupilConfig {
+        enabled: f[35] > 0.5,
+        size: f[36],
+        color: [
+            f[37].clamp(0.0, 255.0) as u8,
+            f[38].clamp(0.0, 255.0) as u8,
+            f[39].clamp(0.0, 255.0) as u8,
+        ],
+        intensity: f[40],
+        glow: f[41],
+        pulse_speed: f[42],
+        pulse_amount: f[43],
+        dark_rim: if len > 60 { f[60] } else { 0.0 },
+    };
+    c.pixel_dither = f[56] > 0.5;
+    c.custom_bg = [
+        f[57].clamp(0.0, 255.0) as u8,
+        f[58].clamp(0.0, 255.0) as u8,
+        f[59].clamp(0.0, 255.0) as u8,
+    ];
+    c.feline_lenticular = if len > 62 { f[62] > 0.5 } else { true };
+    c.pixel_hd_scale = if len > 63 && f[63] > 0.01 { f[63] } else { 1.0 };
+
+    c.speed = f[44];
+    c.blink_rate = f[45];
+    c.organicity = f[46];
+    c.smoothness = f[47];
+    c.show_filaments = f[48] > 0.5;
+    c.show_spores = f[49] > 0.5;
+    c.zoom = f[50];
+    c.density = f[51];
+    c.sync_anatomy_look = f[52] > 0.5;
+    let new_seed = f[53].max(0.0) as u32;
+    let seed_changed = new_seed != c.seed;
+    c.seed = new_seed;
+    c.profile_iris[c.anatomy as usize] = c.iris;
+    if c.anatomy.is_human() {
+        c.profile_skin[c.anatomy as usize] = c.skin;
+    }
+    c.sanitize();
+    h.engine.paused = f[54] > 0.5;
+    h.engine.animation.near_focus = f[55];
+    if seed_changed {
+        h.engine.reseed(new_seed);
+    }
+}
+
+/// Applies per-profile `AnatomyParams` packed as `[f32; 21]`.
+#[no_mangle]
+pub extern "C" fn engine_apply_anatomy_params(
+    ptr: *mut WasmHandle,
+    anatomy: u8,
+    data: *const f32,
+    len: usize,
+) {
+    if ptr.is_null() || data.is_null() || len < 21 {
+        return;
+    }
+    let h = unsafe { &mut *ptr };
+    let f = unsafe { slice::from_raw_parts(data, len) };
+    let idx = AnatomyId::from_u8(anatomy) as usize;
+    let mut p = AnatomyParams {
+        eye_width: f[0],
+        eye_height: f[1],
+        canthal_tilt: f[2],
+        hood_depth: f[3],
+        crease_height: f[4],
+        iris_size: f[5],
+        iris_oval: f[6],
+        iris_glow: f[7],
+        limbus_strength: f[8],
+        lash_length: f[9],
+        lash_density: f[10],
+        lash_curl: f[11],
+        eyeliner_weight: f[12],
+        brow_visible: f[13] > 0.5,
+        brow_strength: f[14],
+        brow_arch: f[15],
+        brow_thickness: f[16],
+        capillaries: f[17],
+        filament_length: f[18],
+        mantle_pleats: f[19],
+        pupil_shape: PupilShapeMode::from_u8(f[20] as u8),
+    };
+    p.sanitize();
+    h.engine.config.params[idx] = p;
 }
 
 #[no_mangle]
-pub extern "C" fn eye_notice_cursor(ptr: *mut WasmEye, yaw: f32, pitch: f32) {
-    let w = unsafe { &mut *ptr };
-    let t = w.engine.animation.time;
-    let mode = w.engine.config.behavior;
-    w.engine
-        .animation
-        .behavior
-        .notice_cursor(t, yaw, pitch, mode);
+pub extern "C" fn engine_set_custom_glyphs(ptr: *mut WasmHandle, utf8: *const u8, len: usize) {
+    if ptr.is_null() || utf8.is_null() {
+        return;
+    }
+    let h = unsafe { &mut *ptr };
+    let bytes = unsafe { slice::from_raw_parts(utf8, len) };
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        h.engine.config.custom_glyphs = s.to_string();
+    }
 }
 
 #[no_mangle]
-pub extern "C" fn eye_notice_typing(ptr: *mut WasmEye, len: usize) {
-    let w = unsafe { &mut *ptr };
-    let t = w.engine.animation.time;
-    w.engine.animation.behavior.notice_typing(t, len);
+pub extern "C" fn engine_set_emotion(ptr: *mut WasmHandle, emotion: u8, intensity: f32) {
+    if ptr.is_null() {
+        return;
+    }
+    let h = unsafe { &mut *ptr };
+    let inten = if intensity >= 0.0 {
+        Some(intensity)
+    } else {
+        None
+    };
+    h.engine.set_emotion(EmotionId::from_u8(emotion), inten);
 }
 
 #[no_mangle]
-pub extern "C" fn eye_look_at(ptr: *mut WasmEye, yaw: f32, pitch: f32, duration: f32, pin: u32) {
-    let w = unsafe { &mut *ptr };
-    let t = w.engine.animation.time;
-    let cy = w.engine.animation.yaw;
-    let cp = w.engine.animation.pitch;
-    w.engine
-        .animation
-        .behavior
-        .look_at(t, yaw, pitch, cy, cp, duration, pin != 0);
+pub extern "C" fn engine_pulse_emotion(
+    ptr: *mut WasmHandle,
+    emotion: u8,
+    strength: f32,
+    decay: f32,
+) {
+    if ptr.is_null() {
+        return;
+    }
+    let h = unsafe { &mut *ptr };
+    h.engine
+        .pulse_emotion(EmotionId::from_u8(emotion), strength, decay);
 }
 
 #[no_mangle]
-pub extern "C" fn eye_clear_gaze(ptr: *mut WasmEye) {
-    unsafe { (*ptr).engine.animation.behavior.clear_manual() };
+pub extern "C" fn engine_notice_pointer(ptr: *mut WasmHandle, nx: f32, ny: f32) {
+    if ptr.is_null() {
+        return;
+    }
+    unsafe { (*ptr).engine.notice_pointer(nx, ny) };
 }
 
 #[no_mangle]
-pub extern "C" fn eye_step_and_render(
-    ptr: *mut WasmEye,
-    dt: f32,
+pub extern "C" fn engine_notice_typing(ptr: *mut WasmHandle, len: usize) {
+    if ptr.is_null() {
+        return;
+    }
+    unsafe { (*ptr).engine.notice_typing(len) };
+}
+
+#[no_mangle]
+pub extern "C" fn engine_look_at(
+    ptr: *mut WasmHandle,
+    yaw: f32,
+    pitch: f32,
+    duration: f32,
+    pin: u8,
+) {
+    if ptr.is_null() {
+        return;
+    }
+    unsafe { (*ptr).engine.look_at(yaw, pitch, duration, pin != 0) };
+}
+
+#[no_mangle]
+pub extern "C" fn engine_clear_gaze(ptr: *mut WasmHandle) {
+    if ptr.is_null() {
+        return;
+    }
+    unsafe { (*ptr).engine.clear_gaze() };
+}
+
+#[no_mangle]
+pub extern "C" fn engine_blink(ptr: *mut WasmHandle, depth: f32, slow: f32, double: u8) {
+    if ptr.is_null() {
+        return;
+    }
+    unsafe { (*ptr).engine.blink(depth, slow, double != 0) };
+}
+
+#[no_mangle]
+pub extern "C" fn engine_dilate(ptr: *mut WasmHandle, amount: f32) {
+    if ptr.is_null() {
+        return;
+    }
+    unsafe { (*ptr).engine.animation.dilate(amount) };
+}
+
+#[no_mangle]
+pub extern "C" fn engine_startle(ptr: *mut WasmHandle, intensity: f32) {
+    if ptr.is_null() {
+        return;
+    }
+    unsafe { (*ptr).engine.startle(intensity) };
+}
+
+#[no_mangle]
+pub extern "C" fn engine_poke(ptr: *mut WasmHandle) {
+    if ptr.is_null() {
+        return;
+    }
+    unsafe { (*ptr).engine.poke() };
+}
+
+#[no_mangle]
+pub extern "C" fn engine_trigger_tear(ptr: *mut WasmHandle) {
+    if ptr.is_null() {
+        return;
+    }
+    unsafe { (*ptr).engine.trigger_tear() };
+}
+
+#[no_mangle]
+pub extern "C" fn engine_reboot(ptr: *mut WasmHandle) {
+    if ptr.is_null() {
+        return;
+    }
+    unsafe { (*ptr).engine.reboot() };
+}
+
+#[no_mangle]
+pub extern "C" fn engine_skip_boot(ptr: *mut WasmHandle) {
+    if ptr.is_null() {
+        return;
+    }
+    unsafe { (*ptr).engine.animation.skip_boot() };
+}
+
+#[no_mangle]
+pub extern "C" fn engine_step(ptr: *mut WasmHandle, dt: f32) {
+    if ptr.is_null() {
+        return;
+    }
+    let h = unsafe { &mut *ptr };
+    h.engine.step(dt);
+    let p = &h.engine.last_pose;
+    h.telemetry[0] = p.yaw;
+    h.telemetry[1] = p.pitch;
+    h.telemetry[2] = p.lid;
+    h.telemetry[3] = p.pupil;
+    h.telemetry[4] = p.time;
+    h.telemetry[5] = h.engine.animation.blink_count as f32;
+    h.telemetry[6] = h.engine.animation.behavior.saccade_count as f32;
+    h.telemetry[7] = p.tear_pool;
+    h.telemetry[8] = p.tears.len() as f32;
+    h.telemetry[9] = h.engine.config.emotion as u8 as f32;
+    h.telemetry[10] = p.intensity;
+    h.telemetry[11] = p.profile.slit_weight;
+    h.telemetry[12] = p.profile.heart_weight;
+    h.telemetry[13] = p.profile.love_weight;
+    h.telemetry[14] = h.engine.renderer.cx;
+    h.telemetry[15] = h.engine.renderer.cy;
+}
+
+#[no_mangle]
+pub extern "C" fn engine_shade(
+    ptr: *mut WasmHandle,
     cols: usize,
     rows: usize,
-    w_px: f32,
+    w: f32,
     h_px: f32,
     cell_w: f32,
     cell_h: f32,
     zoom: f32,
 ) {
-    let w = unsafe { &mut *ptr };
-    let view = RenderView {
-        w: w_px,
-        h: h_px,
-        cell_w,
-        cell_h,
-        zoom,
-    };
-    if dt > 0.0 {
-        w.engine.step(dt);
+    if ptr.is_null() {
+        return;
     }
-    w.engine.render(cols, rows, view);
-
-    let p = &w.engine.last_pose;
-    w.telem_buf[0] = p.yaw;
-    w.telem_buf[1] = p.pitch;
-    w.telem_buf[2] = p.pupil;
-    w.telem_buf[3] = p.lid;
-    w.telem_buf[4] = p.time;
-    w.telem_buf[5] = w.engine.animation.blink_count as f32;
-    w.telem_buf[6] = w.engine.animation.behavior.saccade_count as f32;
-    w.telem_buf[7] = w.engine.animation.behavior.activity as u8 as f32;
-    w.telem_buf[8] = p.profile.rage_slit;
-    w.telem_buf[9] = p.profile.heart_weight;
-    w.telem_buf[10] = w.engine.renderer.pix_w as f32;
-    w.telem_buf[11] = w.engine.renderer.pix_h as f32;
+    let h = unsafe { &mut *ptr };
+    h.engine.shade(
+        cols,
+        rows,
+        RenderView {
+            w,
+            h: h_px,
+            cell_w,
+            cell_h,
+            zoom,
+        },
+    );
+    h.telemetry[14] = h.engine.renderer.cx;
+    h.telemetry[15] = h.engine.renderer.cy;
 }
 
 #[no_mangle]
-pub extern "C" fn eye_rgba_ptr(ptr: *const WasmEye) -> *const u8 {
-    unsafe { (*ptr).engine.renderer.rgba.as_ptr() }
+pub extern "C" fn engine_render_static(
+    ptr: *mut WasmHandle,
+    cols: usize,
+    rows: usize,
+    w: f32,
+    h_px: f32,
+    cell_w: f32,
+    cell_h: f32,
+    zoom: f32,
+    time: f32,
+) {
+    if ptr.is_null() {
+        return;
+    }
+    let h = unsafe { &mut *ptr };
+    h.engine.render_static_frame(
+        cols,
+        rows,
+        RenderView {
+            w,
+            h: h_px,
+            cell_w,
+            cell_h,
+            zoom,
+        },
+        time,
+    );
 }
 
 #[no_mangle]
-pub extern "C" fn eye_rgba_len(ptr: *const WasmEye) -> usize {
-    unsafe { (*ptr).engine.renderer.rgba.len() }
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn engine_render_preview(
+    ptr: *mut WasmHandle,
+    anatomy: u8,
+    emotion: u8,
+    iris: usize,
+    organism: usize,
+    skin: usize,
+    color_mode: u8,
+    pupil_shape: u8,
+    w: usize,
+    h_px: usize,
+    zoom: f32,
+) {
+    if ptr.is_null() {
+        return;
+    }
+    let h = unsafe { &mut *ptr };
+    let mut cfg = EyeConfig {
+        anatomy: AnatomyId::from_u8(anatomy),
+        params: h.engine.config.params,
+        ..EyeConfig::default()
+    };
+    if pupil_shape <= 7 {
+        cfg.params[cfg.anatomy as usize].pupil_shape = PupilShapeMode::from_u8(pupil_shape);
+    }
+    cfg.emotion = EmotionId::from_u8(emotion);
+    cfg.intensity = 0.95;
+    cfg.iris = iris;
+    cfg.organism = organism;
+    cfg.skin = skin;
+    cfg.color_mode = ColorModeId::from_u8(color_mode);
+    cfg.backdrop = 6; // studio-halo
+    cfg.show_spores = false;
+    cfg.heart = h.engine.config.heart;
+    cfg.love_dilation_max = h.engine.config.love_dilation_max;
+    cfg.rage_slit_strength = h.engine.config.rage_slit_strength;
+    h.engine.render_static_preview(&cfg, w, h_px, zoom);
 }
 
 #[no_mangle]
-pub extern "C" fn eye_chars_ptr(ptr: *const WasmEye) -> *const u32 {
+pub extern "C" fn engine_exec_command(ptr: *mut WasmHandle, utf8: *const u8, len: usize) -> u8 {
+    if ptr.is_null() || utf8.is_null() {
+        return 0;
+    }
+    let h = unsafe { &mut *ptr };
+    let bytes = unsafe { slice::from_raw_parts(utf8, len) };
+    let Ok(s) = std::str::from_utf8(bytes) else {
+        return 0;
+    };
+    let res = h.engine.execute_command(s);
+    h.cmd_buf = res.message;
+    h.cmd_action = res.action.unwrap_or("").to_string();
+    u8::from(res.ok)
+}
+
+#[no_mangle]
+pub extern "C" fn engine_export_ansi(ptr: *mut WasmHandle, color_mode: u8) -> usize {
+    if ptr.is_null() {
+        return 0;
+    }
+    let h = unsafe { &mut *ptr };
+    h.ansi_buf = h
+        .engine
+        .export_ansi(ColorModeId::from_u8(color_mode))
+        .to_string();
+    h.ansi_buf.len()
+}
+
+#[no_mangle]
+pub extern "C" fn engine_export_text(ptr: *mut WasmHandle) -> usize {
+    if ptr.is_null() {
+        return 0;
+    }
+    let h = unsafe { &mut *ptr };
+    h.text_buf = h.engine.export_text().to_string();
+    h.text_buf.len()
+}
+
+// Buffer & layout getters
+#[no_mangle]
+pub extern "C" fn engine_pix_w(ptr: *const WasmHandle) -> usize {
+    unsafe { (*ptr).engine.renderer.pix_w }
+}
+#[no_mangle]
+pub extern "C" fn engine_pix_h(ptr: *const WasmHandle) -> usize {
+    unsafe { (*ptr).engine.renderer.pix_h }
+}
+#[no_mangle]
+pub extern "C" fn engine_pix_rgba_ptr(ptr: *const WasmHandle) -> *const u8 {
+    unsafe { (*ptr).engine.renderer.pix_rgba.as_ptr() }
+}
+#[no_mangle]
+pub extern "C" fn engine_pix_ox(ptr: *const WasmHandle) -> f32 {
+    unsafe { (*ptr).engine.renderer.pix_ox }
+}
+#[no_mangle]
+pub extern "C" fn engine_pix_oy(ptr: *const WasmHandle) -> f32 {
+    unsafe { (*ptr).engine.renderer.pix_oy }
+}
+#[no_mangle]
+pub extern "C" fn engine_pix_step_x(ptr: *const WasmHandle) -> f32 {
+    unsafe { (*ptr).engine.renderer.pix_step_x }
+}
+#[no_mangle]
+pub extern "C" fn engine_pix_step_y(ptr: *const WasmHandle) -> f32 {
+    unsafe { (*ptr).engine.renderer.pix_step_y }
+}
+
+#[no_mangle]
+pub extern "C" fn engine_cols(ptr: *const WasmHandle) -> usize {
+    unsafe { (*ptr).engine.renderer.cols }
+}
+#[no_mangle]
+pub extern "C" fn engine_rows(ptr: *const WasmHandle) -> usize {
+    unsafe { (*ptr).engine.renderer.rows }
+}
+#[no_mangle]
+pub extern "C" fn engine_ox(ptr: *const WasmHandle) -> f32 {
+    unsafe { (*ptr).engine.renderer.ox }
+}
+#[no_mangle]
+pub extern "C" fn engine_oy(ptr: *const WasmHandle) -> f32 {
+    unsafe { (*ptr).engine.renderer.oy }
+}
+#[no_mangle]
+pub extern "C" fn engine_chars_ptr(ptr: *const WasmHandle) -> *const u32 {
     unsafe { (*ptr).engine.renderer.chars.as_ptr() }
 }
-
 #[no_mangle]
-pub extern "C" fn eye_fg_ptr(ptr: *const WasmEye) -> *const u8 {
+pub extern "C" fn engine_fg_ptr(ptr: *const WasmHandle) -> *const u8 {
     unsafe { (*ptr).engine.renderer.fg.as_ptr() }
 }
-
 #[no_mangle]
-pub extern "C" fn eye_bg_ptr(ptr: *const WasmEye) -> *const u8 {
-    unsafe { (*ptr).engine.renderer.bg.as_ptr() }
+pub extern "C" fn engine_bg_rgba_ptr(ptr: *const WasmHandle) -> *const u8 {
+    unsafe { (*ptr).engine.renderer.bg_rgba.as_ptr() }
 }
-
 #[no_mangle]
-pub extern "C" fn eye_has_bg_ptr(ptr: *const WasmEye) -> *const u8 {
+pub extern "C" fn engine_has_bg_ptr(ptr: *const WasmHandle) -> *const u8 {
     unsafe { (*ptr).engine.renderer.has_bg.as_ptr() }
 }
 
 #[no_mangle]
-pub extern "C" fn eye_export_ansi(ptr: *mut WasmEye, color_mode: u32) -> usize {
-    let w = unsafe { &mut *ptr };
-    let s = w.engine.export_ansi(ColorModeId::from_u8(color_mode as u8));
-    w.export_buf = s.into_bytes();
-    w.export_buf.len()
+pub extern "C" fn engine_preview_w(ptr: *const WasmHandle) -> usize {
+    unsafe { (*ptr).engine.preview_renderer.pix_w }
+}
+#[no_mangle]
+pub extern "C" fn engine_preview_h(ptr: *const WasmHandle) -> usize {
+    unsafe { (*ptr).engine.preview_renderer.pix_h }
+}
+#[no_mangle]
+pub extern "C" fn engine_preview_rgba_ptr(ptr: *const WasmHandle) -> *const u8 {
+    unsafe { (*ptr).engine.preview_renderer.pix_rgba.as_ptr() }
 }
 
 #[no_mangle]
-pub extern "C" fn eye_export_text(ptr: *mut WasmEye) -> usize {
-    let w = unsafe { &mut *ptr };
-    let s = w.engine.export_text();
-    w.export_buf = s.into_bytes();
-    w.export_buf.len()
+pub extern "C" fn engine_telemetry_ptr(ptr: *const WasmHandle) -> *const f32 {
+    unsafe { (*ptr).telemetry.as_ptr() }
+}
+#[no_mangle]
+pub extern "C" fn engine_activity_ptr(ptr: *const WasmHandle) -> *const u8 {
+    unsafe { (*ptr).engine.animation.behavior.activity.as_ptr() }
+}
+#[no_mangle]
+pub extern "C" fn engine_activity_len(ptr: *const WasmHandle) -> usize {
+    let h = unsafe { &*ptr };
+    h.engine.animation.behavior.activity.len()
+}
+#[no_mangle]
+pub extern "C" fn engine_ansi_ptr(ptr: *const WasmHandle) -> *const u8 {
+    let h = unsafe { &*ptr };
+    h.ansi_buf.as_ptr()
+}
+#[no_mangle]
+pub extern "C" fn engine_text_ptr(ptr: *const WasmHandle) -> *const u8 {
+    let h = unsafe { &*ptr };
+    h.text_buf.as_ptr()
+}
+#[no_mangle]
+pub extern "C" fn engine_cmd_msg_ptr(ptr: *const WasmHandle) -> *const u8 {
+    let h = unsafe { &*ptr };
+    h.cmd_buf.as_ptr()
+}
+#[no_mangle]
+pub extern "C" fn engine_cmd_msg_len(ptr: *const WasmHandle) -> usize {
+    let h = unsafe { &*ptr };
+    h.cmd_buf.len()
+}
+#[no_mangle]
+pub extern "C" fn engine_cmd_action_ptr(ptr: *const WasmHandle) -> *const u8 {
+    let h = unsafe { &*ptr };
+    h.cmd_action.as_ptr()
+}
+#[no_mangle]
+pub extern "C" fn engine_cmd_action_len(ptr: *const WasmHandle) -> usize {
+    let h = unsafe { &*ptr };
+    h.cmd_action.len()
 }
 
+/// Combined single-crossing step + shade (merged from `2nd-best-eye-v4-2nd-try`).
 #[no_mangle]
-pub extern "C" fn eye_export_ptr(ptr: *const WasmEye) -> *const u8 {
-    unsafe { (*ptr).export_buf.as_ptr() }
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn engine_step_and_shade(
+    ptr: *mut WasmHandle,
+    dt: f32,
+    cols: usize,
+    rows: usize,
+    w: f32,
+    h_px: f32,
+    cell_w: f32,
+    cell_h: f32,
+    zoom: f32,
+) {
+    if ptr.is_null() {
+        return;
+    }
+    if dt > 0.0 {
+        engine_step(ptr, dt);
+    }
+    engine_shade(ptr, cols, rows, w, h_px, cell_w, cell_h, zoom);
 }
 
+/// Non-destructive hover emotion preview (merged from `180-frames` & `4th-v4`).
 #[no_mangle]
-pub extern "C" fn eye_rgba_w(ptr: *const WasmEye) -> usize {
-    unsafe { (*ptr).engine.renderer.rgba_w }
+pub extern "C" fn engine_set_preview_emotion(ptr: *mut WasmHandle, emotion_or_neg: i32) {
+    if ptr.is_null() {
+        return;
+    }
+    let h = unsafe { &mut *ptr };
+    let prev = if emotion_or_neg < 0 {
+        None
+    } else {
+        Some(EmotionId::from_u8(emotion_or_neg as u8))
+    };
+    h.engine.animation.emotions.set_preview(prev);
 }
 
+/// Immediately snaps the active emotion profile (merged from `4th-v4` / `2nd-v4`).
 #[no_mangle]
-pub extern "C" fn eye_rgba_h(ptr: *const WasmEye) -> usize {
-    unsafe { (*ptr).engine.renderer.rgba_h }
+pub extern "C" fn engine_snap_emotion(ptr: *mut WasmHandle) {
+    if ptr.is_null() {
+        return;
+    }
+    let h = unsafe { &mut *ptr };
+    h.engine.animation.emotions.snap_to_target();
 }
 
+/// Uploads glyph atlas metadata and returns a mutable pointer to its alpha buffer (merged from `180-frames`).
 #[no_mangle]
-pub extern "C" fn eye_pix_w(ptr: *const WasmEye) -> usize {
-    unsafe { (*ptr).engine.renderer.pix_w }
-}
-
-#[no_mangle]
-pub extern "C" fn eye_pix_h(ptr: *const WasmEye) -> usize {
-    unsafe { (*ptr).engine.renderer.pix_h }
-}
-
-#[no_mangle]
-pub extern "C" fn eye_atlas_alloc_cp(ptr: *mut WasmEye, count: usize) -> *mut u32 {
-    let w = unsafe { &mut *ptr };
-    w.atlas_cp_buf.resize(count, 32);
-    w.atlas_cp_buf.as_mut_ptr()
-}
-
-#[no_mangle]
-pub extern "C" fn eye_atlas_commit_meta(
-    ptr: *mut WasmEye,
+pub extern "C" fn engine_atlas_alloc(
+    ptr: *mut WasmHandle,
     cell_w: usize,
     cell_h: usize,
+    cps_ptr: *const u32,
     count: usize,
 ) -> *mut u8 {
-    let w = unsafe { &mut *ptr };
-    let n = count.min(w.atlas_cp_buf.len());
-    w.engine
-        .renderer
-        .atlas
-        .set_metadata(cell_w, cell_h, &w.atlas_cp_buf[..n]);
-    w.engine.renderer.atlas.alpha.as_mut_ptr()
+    if ptr.is_null() || cps_ptr.is_null() || count == 0 || cell_w == 0 || cell_h == 0 {
+        return std::ptr::null_mut();
+    }
+    let h = unsafe { &mut *ptr };
+    let cps = unsafe { slice::from_raw_parts(cps_ptr, count) };
+    h.engine.renderer.atlas.set_metadata(cell_w, cell_h, cps);
+    h.engine.renderer.atlas.alpha.as_mut_ptr()
+}
+
+/// Composites the current ASCII cell grid into packed RGBA via the Rust glyph atlas.
+#[no_mangle]
+pub extern "C" fn engine_composite_ascii(ptr: *mut WasmHandle) -> usize {
+    if ptr.is_null() {
+        return usize::MAX;
+    }
+    let h = unsafe { &mut *ptr };
+    let cfg = &h.engine.config;
+    h.engine.renderer.composite_ascii(cfg)
 }
 
 #[no_mangle]
-pub extern "C" fn eye_composite_ascii(ptr: *mut WasmEye) -> usize {
-    let w = unsafe { &mut *ptr };
-    w.engine.renderer.composite_ascii(&w.engine.config)
+pub extern "C" fn engine_atlas_rgba_ptr(ptr: *const WasmHandle) -> *const u8 {
+    unsafe { (*ptr).engine.renderer.atlas_rgba.as_ptr() as *const u8 }
+}
+#[no_mangle]
+pub extern "C" fn engine_atlas_w(ptr: *const WasmHandle) -> usize {
+    unsafe { (*ptr).engine.renderer.atlas_w }
+}
+#[no_mangle]
+pub extern "C" fn engine_atlas_h(ptr: *const WasmHandle) -> usize {
+    unsafe { (*ptr).engine.renderer.atlas_h }
+}
+
+#[no_mangle]
+pub extern "C" fn engine_export_diff_ansi(ptr: *mut WasmHandle, color_mode: u8) -> usize {
+    if ptr.is_null() {
+        return 0;
+    }
+    let h = unsafe { &mut *ptr };
+    h.ansi_buf = h
+        .engine
+        .renderer
+        .to_diff_ansi(ColorModeId::from_u8(color_mode));
+    h.ansi_buf.len()
 }

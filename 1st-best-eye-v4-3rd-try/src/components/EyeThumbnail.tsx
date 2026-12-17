@@ -1,93 +1,115 @@
-import { useEffect, useState } from 'react';
-import { getSharedThumbnailHandle, type EyeConfig } from '../eye';
-
-const THUMB_CACHE = new Map<string, string>();
-let offCanvas: HTMLCanvasElement | null = null;
-let offCtx: CanvasRenderingContext2D | null = null;
-
-async function renderThumb(config: EyeConfig, w: number, h: number, zoom: number): Promise<string> {
-  const handle = await getSharedThumbnailHandle();
-  const cols = w;
-  const rows = Math.max(12, Math.floor(h / 2));
-  const pixH = rows * 2;
-  handle.syncConfig(
-    {
-      ...config,
-      behavior: 'manual',
-      renderMode: 'pixel',
-      pixelMode: 'halfblock',
-      pixelAA: true,
-      pixelDither: false,
-      pixelGrid: false,
-      showSpores: false,
-      organicity: 0,
-    },
-    true,
-  );
-  handle.forceOpen();
-  handle.stepAndRender(0.001, cols, rows, cols * 2, pixH * 2, 2, 4, zoom);
-
-  if (!offCanvas) {
-    offCanvas = document.createElement('canvas');
-    offCtx = offCanvas.getContext('2d');
-  }
-  offCanvas.width = cols;
-  offCanvas.height = pixH;
-  const img = offCtx!.createImageData(cols, pixH);
-  img.data.set(handle.rgbaView());
-  offCtx!.putImageData(img, 0, 0);
-  return offCanvas.toDataURL('image/png');
-}
+import { memo, useEffect, useState } from 'react';
+import type { AnatomyId, ColorModeId, EmotionId, EyeController, PupilShapeMode } from '../eye';
 
 interface EyeThumbnailProps {
-  config: EyeConfig;
-  cacheKey: string;
+  controller: EyeController;
+  anatomy: AnatomyId;
+  emotion?: EmotionId;
+  iris?: string;
+  organism?: string;
+  skin?: string;
+  colorMode?: ColorModeId;
+  pupilShape?: PupilShapeMode;
   width?: number;
   height?: number;
   zoom?: number;
   className?: string;
-  alt: string;
+  alt?: string;
 }
 
-export function EyeThumbnail({
-  config,
-  cacheKey,
-  width = 160,
-  height = 88,
+const thumbCache = new Map<string, string>();
+let sharedCanvas: HTMLCanvasElement | null = null;
+const pendingQueue: Array<() => void> = [];
+let scheduled = false;
+
+function pumpQueue() {
+  scheduled = false;
+  const start = performance.now();
+  while (pendingQueue.length > 0 && performance.now() - start < 20) {
+    pendingQueue.shift()?.();
+  }
+  if (pendingQueue.length > 0) {
+    scheduled = true;
+    setTimeout(pumpQueue, 6);
+  }
+}
+
+function enqueue(job: () => void) {
+  pendingQueue.push(job);
+  if (!scheduled) {
+    scheduled = true;
+    setTimeout(pumpQueue, 0);
+  }
+}
+
+/**
+ * Lazily-queued & cached preview thumbnail rendered directly by the Rust/WASM engine.
+ */
+export const EyeThumbnail = memo(function EyeThumbnail({
+  controller,
+  anatomy,
+  emotion = 'neutral',
+  iris,
+  organism,
+  skin,
+  colorMode = 'truecolor',
+  pupilShape,
+  width = 148,
+  height = 80,
   zoom = 1.06,
   className = '',
-  alt,
+  alt = '',
 }: EyeThumbnailProps) {
-  const [src, setSrc] = useState<string | null>(() => THUMB_CACHE.get(cacheKey) ?? null);
+  const key = `${anatomy}|${emotion}|${iris ?? ''}|${organism ?? ''}|${skin ?? ''}|${colorMode}|${pupilShape ?? ''}|${width}x${height}|${zoom}`;
+  const [src, setSrc] = useState<string | null>(() => thumbCache.get(key) ?? null);
 
   useEffect(() => {
-    const cached = THUMB_CACHE.get(cacheKey);
-    if (cached) {
-      setSrc(cached);
+    const hit = thumbCache.get(key);
+    if (hit) {
+      setSrc(hit);
       return;
     }
-    let alive = true;
-    renderThumb(config, width, height, zoom).then((url) => {
-      if (THUMB_CACHE.size > 96) {
-        const first = THUMB_CACHE.keys().next().value;
-        if (first) THUMB_CACHE.delete(first);
+    let cancelled = false;
+    enqueue(() => {
+      if (cancelled) return;
+      const { w, h, rgba } = controller.renderPreviewRGBA({
+        anatomy,
+        emotion,
+        iris,
+        organism,
+        skin,
+        colorMode,
+        pupilShape,
+        width,
+        height,
+        zoom,
+      });
+      if (!sharedCanvas) sharedCanvas = document.createElement('canvas');
+      sharedCanvas.width = w;
+      sharedCanvas.height = h;
+      const ctx = sharedCanvas.getContext('2d', { alpha: false });
+      if (!ctx) return;
+      ctx.putImageData(new ImageData(rgba, w, h), 0, 0);
+      const url = sharedCanvas.toDataURL('image/png');
+      if (thumbCache.size > 140) {
+        const first = thumbCache.keys().next().value;
+        if (first) thumbCache.delete(first);
       }
-      THUMB_CACHE.set(cacheKey, url);
-      if (alive) setSrc(url);
+      thumbCache.set(key, url);
+      if (!cancelled) setSrc(url);
     });
     return () => {
-      alive = false;
+      cancelled = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cacheKey]);
+  }, [anatomy, colorMode, controller, emotion, height, iris, key, organism, pupilShape, skin, width, zoom]);
 
   return (
-    <div className={`overflow-hidden bg-[#07090d] ${className}`}>
+    <div className={`relative overflow-hidden bg-[#060709] ${className}`}>
       {src ? (
-        <img src={src} alt={alt} className="h-full w-full object-cover" draggable={false} />
+        <img src={src} alt={alt} draggable={false} className="block h-full w-full object-cover" />
       ) : (
         <div className="h-full w-full animate-pulse bg-white/[0.03]" />
       )}
     </div>
   );
-}
+});

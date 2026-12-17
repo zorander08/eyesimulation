@@ -1,18 +1,20 @@
 @import "tailwindcss";
 
-@theme {
+@theme inline {
   --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
 }
 
 :root {
   color-scheme: dark;
   --accent: #d8b87c;
   --accent-soft: rgba(216, 184, 124, 0.14);
-  --surface: rgba(11, 13, 17, 0.9);
-  --surface-elevated: rgba(18, 21, 27, 0.92);
-  --hairline: rgba(255, 255, 255, 0.075);
-  --hairline-strong: rgba(255, 255, 255, 0.15);
+  --surface: rgba(11, 13, 17, 0.92);
+  --surface-elevated: rgba(18, 21, 27, 0.94);
+  --hairline: rgba(255, 255, 255, 0.08);
+  --hairline-strong: rgba(255, 255, 255, 0.16);
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
 }
 
 html,
@@ -20,13 +22,44 @@ body,
 #root {
   height: 100%;
   width: 100%;
+}
+
+html {
+  background: #060709;
   overflow: hidden;
+  overscroll-behavior: none;
 }
 
 body {
+  margin: 0;
   background: #060709;
   color: #ece8e1;
+  overflow: hidden;
   font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  -webkit-tap-highlight-color: transparent;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+}
+
+button {
+  touch-action: manipulation;
+}
+
+::selection {
+  background: rgba(216, 184, 124, 0.3);
+  color: #f8f3ea;
+}
+
+:focus-visible {
+  outline: 2px solid rgba(216, 184, 124, 0.9);
+  outline-offset: 2px;
 }
 
 .font-mono-raw {
@@ -35,22 +68,25 @@ body {
   font-feature-settings: "liga" 0, "calt" 0;
 }
 
-/* Subtle refined scrollbars (best-eye v1 identity) */
 .ui-scroll {
   scrollbar-width: thin;
-  scrollbar-color: rgba(255, 255, 255, 0.12) transparent;
+  scrollbar-color: rgba(255, 255, 255, 0.14) transparent;
 }
+
 .ui-scroll::-webkit-scrollbar {
   width: 5px;
   height: 5px;
 }
+
 .ui-scroll::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.14);
   border-radius: 999px;
 }
+
 .ui-scroll::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.24);
+  background: rgba(255, 255, 255, 0.26);
 }
+
 .ui-scroll::-webkit-scrollbar-track {
   background: transparent;
 }
@@ -58,11 +94,11 @@ body {
 .no-scrollbar {
   scrollbar-width: none;
 }
+
 .no-scrollbar::-webkit-scrollbar {
   display: none;
 }
 
-/* Precision range slider (filled track driven by --pct) */
 input[type="range"].eye-slider {
   -webkit-appearance: none;
   appearance: none;
@@ -127,8 +163,17 @@ input[type="range"].eye-slider::-moz-range-thumb {
   transition: transform 0.14s ease, background-color 0.14s ease;
 }
 
+input[type="range"].eye-slider:focus-visible {
+  outline: none;
+}
+
+input[type="range"].eye-slider:focus-visible::-webkit-slider-thumb {
+  box-shadow: 0 0 0 4px rgba(216, 184, 124, 0.28), 0 2px 8px rgba(0, 0, 0, 0.6);
+}
+
 @keyframes pulse-live {
-  0%, 100% {
+  0%,
+  100% {
     opacity: 1;
     transform: scale(1);
   }
@@ -170,4 +215,45 @@ input[type="range"].eye-slider::-moz-range-thumb {
 
 .modal-in {
   animation: modal-in 0.2s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.fade-in {
+  animation: fade-in 0.2s ease both;
+}
+
+/* prefers-reduced-motion: no decorative movement, no pulsing, no modal/panel slides.
+   The eye itself is the content and keeps rendering. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+    transition-duration: 0.001ms !important;
+  }
+
+  .pulse-live,
+  .animate-spin,
+  .animate-pulse,
+  .panel-in,
+  .modal-in,
+  .fade-in {
+    animation: none !important;
+  }
+
+  .panel-in,
+  .modal-in {
+    opacity: 1 !important;
+    transform: none !important;
+  }
 }

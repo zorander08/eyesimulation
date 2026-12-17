@@ -8,68 +8,133 @@ import type {
   EmotionId,
   EyeConfig,
   EyePreset,
+  HeartPupilConfig,
   PupilShapeMode,
   RenderModeId,
-  RGB,
+  SkinAdjust,
 } from './types';
+
+// Enum index maps mirroring `crates/uncanny-eye-core/src/types.rs` exactly
+export const ANATOMY_INDEX: Record<AnatomyId, number> = { entity: 0, masculine: 1, feminine: 2 };
+export const EMOTION_INDEX: Record<EmotionId, number> = {
+  neutral: 0,
+  shock: 1,
+  love: 2,
+  'strongly-in-love': 3,
+  rage: 4,
+  fear: 5,
+  focus: 6,
+  disgust: 7,
+  sadness: 8,
+  sleepy: 9,
+  hunt: 10,
+  dream: 11,
+};
+export const RENDER_INDEX: Record<RenderModeId, number> = {
+  ascii: 0,
+  dense: 1,
+  punctuation: 2,
+  extended: 3,
+  alphanumeric: 4,
+  etching: 5,
+  custom: 6,
+  'fullcolor-ascii': 7,
+  pixel: 8,
+};
+export const COLOR_INDEX: Record<ColorModeId, number> = {
+  truecolor: 0,
+  ansi256: 1,
+  ansi16: 2,
+  mono: 3,
+  amber: 4,
+  'cold-organic': 5,
+  biolum: 6,
+  thermal: 7,
+  sanguine: 8,
+  mycelium: 9,
+};
+export const FILL_INDEX: Record<CellFillMode, number> = { void: 0, veil: 1, solid: 2 };
+export const BEHAVIOR_INDEX: Record<BehaviorModeId, number> = {
+  follow: 0,
+  auto: 1,
+  stare: 2,
+  reading: 3,
+  scan: 4,
+  manual: 5,
+};
+export const PUPIL_INDEX: Record<PupilShapeMode, number> = {
+  auto: 0,
+  round: 1,
+  ovoid: 2,
+  slit: 3,
+  'w-bar': 4,
+  diamond: 5,
+  heart: 6,
+  expressive: 7,
+};
+export const BACKDROP_INDEX: Record<BackdropId, number> = {
+  auto: 0,
+  obsidian: 1,
+  carbon: 2,
+  midnight: 3,
+  espresso: 4,
+  slate: 5,
+  'studio-halo': 6,
+  custom: 7,
+};
 
 export interface AnatomyMeta {
   id: AnatomyId;
-  idx: number;
   label: string;
-  short: string;
-  subtitle: string;
+  en: string;
   source: string;
+  tagline: string;
   desc: string;
-  traits: [string, string, string];
-  accent: string;
+  traits: string[];
   defaultIris: string;
+  defaultSkin: string;
   defaultOrganism: string;
 }
 
 export const ANATOMIES: Record<AnatomyId, AnatomyMeta> = {
   entity: {
     id: 'entity',
-    idx: 0,
     label: 'Entity',
-    short: 'Организм',
-    subtitle: 'Unknown Organism',
-    source: 'best-eye / v2',
-    desc: 'Автономная нечеловеческая сущность: скульптурная мышечная мантия с радиальными складками, сенсорные папиллы, био-нити и трансформирующийся зрачок.',
-    traits: ['радиальная мантия', 'щелевой / W-зрачок', 'био-нити и папиллы'],
-    accent: '#d8b87c',
+    en: 'Unknown Organism',
+    source: 'best-eye/',
+    tagline: 'Неизвестный биологический организм',
+    desc: 'Автономная нечеловеческая сущность: скульптурная мышечная мантия, радиальные складки, сенсорные папиллы, био-нити и морфируемый зрачок с тапетумом.',
+    traits: ['Органическая мантия', 'Морфинг зрачка', 'Био-нити и папиллы'],
     defaultIris: 'ochre',
+    defaultSkin: 'porcelain',
     defaultOrganism: 'abyssal',
   },
   masculine: {
     id: 'masculine',
-    idx: 1,
     label: 'Masculine',
-    short: 'Hunter Eye',
-    subtitle: 'Idealized Hunter Eye',
-    source: 'second-best-eye (v2)',
-    desc: 'Выразительный мужской hunter eye из второй версии: кубические кривые Безье век, вытянутый миндаль, позитивный наклон, низкая скульптурная бровь и пронзительная волокнистая радужка.',
-    traits: ['v2 геометрия Безье', 'низкая бровь и веко', 'пронзительный взгляд'],
-    accent: '#7cb5e2',
+    en: 'Idealized Hunter Eye',
+    source: 'second-best-eye/',
+    tagline: 'Мужской Hunter Eye · v2',
+    desc: 'Точный перенос мужской модели из второй версии: кубический Безье-риг, вытянутый миндаль с положительным наклоном, низкое нависание века, скульптурная бровь и пронзительная волокнистая радужка.',
+    traits: ['Риг v2 (Безье)', 'Скульптурная бровь', 'Кристальная радужка'],
     defaultIris: 'steel',
+    defaultSkin: 'porcelain',
     defaultOrganism: 'abyssal',
   },
   feminine: {
     id: 'feminine',
-    idx: 2,
     label: 'Feminine',
-    short: 'Anime · Real',
-    subtitle: 'Anime-Inspired Realism',
-    source: '3d-best-eye (v3)',
-    desc: 'Идеализированный женский глаз из третьей версии: парящая открытая арка века, изящная двойная складка, 11 пучковых вееров ресниц со стрелкой и многослойная сияющая радужка.',
-    traits: ['v3 Anime-Realism', '11×5 пучки ресниц', 'каустика радужки'],
-    accent: '#c89be8',
+    en: 'Anime-Inspired Realism',
+    source: '3d-best-eye/',
+    tagline: 'Женский глаз · v3',
+    desc: 'Точный перенос женской модели из третьей версии: парящая плавная арка века, воздушная двойная складка, 5-прядевые пучки ресниц, каллиграфическая стрелка и многослойная сияющая радужка.',
+    traits: ['Модель v3', 'Драгоценная радужка', 'Пучки 5× ресниц'],
     defaultIris: 'cerulean-aria',
+    defaultSkin: 'ivory-rose',
     defaultOrganism: 'opal',
   },
 };
-
-export const ANATOMY_LIST: AnatomyMeta[] = [ANATOMIES.entity, ANATOMIES.masculine, ANATOMIES.feminine];
+export const ANATOMY_LIST = Object.values(ANATOMIES);
 
 export const DEFAULT_ANATOMY_PARAMS: Record<AnatomyId, AnatomyParams> = {
   entity: {
@@ -87,13 +152,14 @@ export const DEFAULT_ANATOMY_PARAMS: Record<AnatomyId, AnatomyParams> = {
     lashCurl: 0.0,
     eyelinerWeight: 0.0,
     browVisible: false,
+    browStrength: 0.0,
     browArch: 0.0,
     browThickness: 1.0,
-    browStrength: 0.0,
     capillaries: 1.0,
+    filamentLength: 1.0,
+    mantlePleats: 1.0,
     pupilShape: 'auto',
   },
-  // Verbatim second-best-eye/ defaults
   masculine: {
     eyeWidth: 1.0,
     eyeHeight: 1.0,
@@ -103,19 +169,20 @@ export const DEFAULT_ANATOMY_PARAMS: Record<AnatomyId, AnatomyParams> = {
     irisSize: 0.96,
     irisOval: 1.01,
     irisGlow: 1.05,
-    limbusStrength: 1.15,
+    limbusStrength: 1.0,
     lashLength: 0.72,
     lashDensity: 0.9,
-    lashCurl: 0.18,
+    lashCurl: 0.36,
     eyelinerWeight: 1.0,
     browVisible: true,
+    browStrength: 1.0,
     browArch: -0.06,
     browThickness: 1.08,
-    browStrength: 0.92,
-    capillaries: 0.55,
+    capillaries: 0.65,
+    filamentLength: 0.0,
+    mantlePleats: 0.0,
     pupilShape: 'auto',
   },
-  // Verbatim 3d-best-eye/ defaults
   feminine: {
     eyeWidth: 1.0,
     eyeHeight: 1.0,
@@ -131,25 +198,102 @@ export const DEFAULT_ANATOMY_PARAMS: Record<AnatomyId, AnatomyParams> = {
     lashCurl: 1.18,
     eyelinerWeight: 1.2,
     browVisible: true,
-    browArch: 0.22,
-    browThickness: 0.85,
     browStrength: 0.42,
+    browArch: 0.18,
+    browThickness: 0.78,
     capillaries: 0.3,
+    filamentLength: 0.0,
+    mantlePleats: 0.0,
     pupilShape: 'auto',
   },
 };
 
-export function cloneAnatomyParams(): Record<AnatomyId, AnatomyParams> {
-  return {
+export const DEFAULT_SKIN_ADJUST: SkinAdjust = { hue: 0, brightness: 0, saturation: 0, temperature: 0 };
+
+export const DEFAULT_HEART_CONFIG: HeartPupilConfig = {
+  enabled: true,
+  size: 0.56,
+  color: '#ff4c94',
+  intensity: 1.0,
+  glow: 0.95,
+  pulseSpeed: 1.25,
+  pulseAmount: 0.65,
+  darkRim: 0.0,
+};
+
+export const DEFAULT_CONFIG: EyeConfig = {
+  anatomy: 'feminine',
+  anatomyParams: {
     entity: { ...DEFAULT_ANATOMY_PARAMS.entity },
     masculine: { ...DEFAULT_ANATOMY_PARAMS.masculine },
     feminine: { ...DEFAULT_ANATOMY_PARAMS.feminine },
-  };
-}
+  },
+  syncAnatomyLook: true,
+  profileIris: { entity: 'ochre', masculine: 'steel', feminine: 'cerulean-aria' },
+  profileSkin: { entity: 'porcelain', masculine: 'porcelain', feminine: 'ivory-rose' },
+
+  emotion: 'neutral',
+  intensity: 0.9,
+  autoReturn: false,
+
+  behavior: 'follow',
+  autonomous: true,
+
+  renderMode: 'pixel',
+  customGlyphs: '@ # $ % & * + = - / \\ | ~ ^ < >',
+  customAutoSort: true,
+  customInvert: false,
+  customContours: true,
+
+  pixelMode: 'halfblock',
+  pixelSmoothing: true,
+  pixelDither: false,
+  pixelGrid: false,
+  adaptiveQuality: false,
+  fpsCap: 0,
+  blitBackend: 'auto',
+
+  colorMode: 'truecolor',
+  cellFill: 'veil',
+  backdrop: 'auto',
+  customBg: '#08090e',
+
+  iris: 'cerulean-aria',
+  organism: 'abyssal',
+  skin: 'ivory-rose',
+  skinAdjust: { ...DEFAULT_SKIN_ADJUST },
+  lashColor: 'obsidian',
+  useCustomLashColor: false,
+
+  brightness: 1.0,
+  contrast: 1.0,
+  saturation: 1.0,
+  reflections: 1.05,
+  detail: 1.0,
+  light: 0.6,
+  pupilScale: 1.0,
+
+  rageSlitStrength: 1.0,
+  felineLenticular: true,
+  loveDilationMax: 0.86,
+  loveDilationStrength: 1.0,
+  heart: { ...DEFAULT_HEART_CONFIG },
+
+  speed: 1.0,
+  blinkRate: 1.0,
+  organicity: 0.74,
+  smoothness: 1.0,
+
+  showFilaments: true,
+  showSpores: true,
+
+  zoom: 1.0,
+  density: 1.08,
+  seed: 1977,
+};
 
 export interface EmotionMeta {
   id: EmotionId;
-  idx: number;
   label: string;
   en: string;
   cue: string;
@@ -157,559 +301,236 @@ export interface EmotionMeta {
   badge?: string;
 }
 
-export const EMOTIONS: Record<EmotionId, EmotionMeta> = {
-  neutral: {
-    id: 'neutral',
-    idx: 0,
-    label: 'Нейтрально',
-    en: 'Neutral',
-    cue: 'Спокойное живое присутствие и естественное дыхание',
-    accent: '#c4b8a3',
-  },
-  shock: {
-    id: 'shock',
-    idx: 1,
-    label: 'Шок',
-    en: 'Shock',
-    cue: 'Резкое раскрытие век, широкий зрачок и короткое замирание',
-    accent: '#e6eef7',
-  },
-  love: {
-    id: 'love',
-    idx: 2,
-    label: 'Привязанность',
-    en: 'Love / Affection',
-    cue: 'Сильно расширенный звёздный зрачок, чистая склера и мягкий тёплый взгляд',
-    accent: '#f0b88a',
-  },
-  'strongly-in-love': {
-    id: 'strongly-in-love',
-    idx: 3,
-    label: 'Влюблённость',
-    en: 'Strongly in Love',
-    cue: 'Геометрический сердцевидный зрачок внутри радужки, мягкая пульсация и сияние',
-    accent: '#ff4f93',
-    badge: '♥',
-  },
-  rage: {
-    id: 'rage',
-    idx: 4,
-    label: 'Ярость',
-    en: 'Rage',
-    cue: 'Узкая вертикальная кошачья щель зрачка на всех профилях, напряжение и дрожь',
-    accent: '#e05344',
-  },
-  fear: {
-    id: 'fear',
-    idx: 5,
-    label: 'Страх',
-    en: 'Fear',
-    cue: 'Широко открытый глаз, расширенный чёткий зрачок и тревожный бегающий взгляд',
-    accent: '#8cb8d4',
-  },
-  focus: {
-    id: 'focus',
-    idx: 6,
-    label: 'Концентрация',
-    en: 'Focus',
-    cue: 'Собранный узкий зрачок, спокойная фиксация и редкое моргание',
-    accent: '#d8c592',
-  },
-  disgust: {
-    id: 'disgust',
-    idx: 7,
-    label: 'Отвращение',
-    en: 'Disgust',
-    cue: 'Асимметричный прищур, приподнятое нижнее веко и отвод взгляда',
-    accent: '#9eb368',
-  },
-  sadness: {
-    id: 'sadness',
-    idx: 8,
-    label: 'Грусть',
-    en: 'Sadness',
-    cue: 'Опущенный тихий взгляд, влага на нижнем веке и стекающие капли слёз',
-    accent: '#7ea2cc',
-  },
-  sleepy: {
-    id: 'sleepy',
-    idx: 9,
-    label: 'Сонливость',
-    en: 'Sleepy',
-    cue: 'Тяжёлые полуприкрытые веки, долгие моргания и вязкий взгляд',
-    accent: '#9c92ad',
-  },
-  hunt: {
-    id: 'hunt',
-    idx: 10,
-    label: 'Охота',
-    en: 'Hunt',
-    cue: 'Хищный захват цели, пронзительный зрачок и редкое моргание',
-    accent: '#dfb94e',
-  },
-  dream: {
-    id: 'dream',
-    idx: 11,
-    label: 'Сон · REM',
-    en: 'Dream',
-    cue: 'Сомкнутые веки и быстрые движения глаза во время сновидений',
-    accent: '#848bb0',
-  },
-};
+export const EMOTION_LIST: EmotionMeta[] = [
+  { id: 'neutral', label: 'Нейтрально', en: 'Neutral', cue: 'Спокойное присутствие и живые микросаккады', accent: '#b7aa94' },
+  { id: 'shock', label: 'Шок', en: 'Shock', cue: 'Расширенный зрачок · раскрытые веки · замирание', accent: '#e6eef5' },
+  { id: 'love', label: 'Привязанность', en: 'Love / Affection', cue: 'Сильное расширение зрачка · чистая склера · тёплый блеск', accent: '#f0b89e', badge: 'MAX' },
+  { id: 'strongly-in-love', label: 'Влюблённость', en: 'Strongly in Love', cue: 'Геометрический пульсирующий зрачок-сердце со свечением', accent: '#ff5c9e', badge: '♥' },
+  { id: 'rage', label: 'Ярость', en: 'Rage', cue: 'Узкая вертикальная щель · капилляры · дрожь · хмурый взгляд', accent: '#d95342', badge: 'SLIT' },
+  { id: 'fear', label: 'Страх', en: 'Fear', cue: 'Ровный расширенный зрачок · быстрые тревожные взгляды', accent: '#8cb3c9' },
+  { id: 'focus', label: 'Концентрация', en: 'Focus', cue: 'Собранный узкий зрачок · стальная неподвижность', accent: '#d4c392' },
+  { id: 'disgust', label: 'Отвращение', en: 'Disgust', cue: 'Асимметричный прищур · отведение взгляда', accent: '#98ad63' },
+  { id: 'sadness', label: 'Грусть', en: 'Sadness', cue: 'Накопление слезы и живая капля · опущенный взгляд', accent: '#7ea2cc' },
+  { id: 'sleepy', label: 'Сонливость', en: 'Sleepy', cue: 'Тяжёлые веки · медленные долгие моргания', accent: '#91889c' },
+  { id: 'hunt', label: 'Охота', en: 'Hunt', cue: 'Захват цели · суженный зрачок · редкое моргание', accent: '#d9b54a' },
+  { id: 'dream', label: 'Сон · REM', en: 'Dream / Sleep', cue: 'Сомкнутые веки · движение роговицы в фазе REM', accent: '#7d82a3' },
+];
+export const EMOTIONS = Object.fromEntries(EMOTION_LIST.map((e) => [e.id, e])) as Record<EmotionId, EmotionMeta>;
 
-export const EMOTION_LIST: EmotionMeta[] = Object.values(EMOTIONS);
-
-export interface RenderModeMeta {
-  id: RenderModeId;
-  idx: number;
-  label: string;
-  desc: string;
-  sample: string;
-  badge?: string;
-}
-
-export const RENDER_MODES: Record<RenderModeId, RenderModeMeta> = {
-  ascii: { id: 'ascii', idx: 0, label: 'Classic ASCII', desc: 'Классические 17 глифов + направленные штрихи', sample: '.:-=+*#%@' },
-  dense: { id: 'dense', idx: 1, label: 'Dense ASCII', desc: 'Расширенная 70-символьная шкала плотности', sample: ".'`Ilrxz#MW@" },
-  punctuation: { id: 'punctuation', idx: 2, label: 'Punctuation', desc: 'Только знаки препинания и операторы', sample: ".,:;~-_!+*#@" },
-  extended: { id: 'extended', idx: 3, label: 'Extended Symbols', desc: 'Unicode · ≈ ◇ ◈ ✦ ♥ и тонкие контуры', sample: '·≈◇◈✦♥' },
-  alphanumeric: { id: 'alphanumeric', idx: 4, label: 'Alphanumeric', desc: 'Типографская матрица из букв и цифр', sample: 'il1rx0O9MW' },
-  etching: { id: 'etching', idx: 5, label: 'Etching / Hatching', desc: 'Анатомическая гравюра перекрёстным штрихом', sample: '.:-/\\xX#' },
-  custom: { id: 'custom', idx: 6, label: 'Custom Glyphs', desc: 'Свой набор символов от светлого к плотному', sample: '.:acgt#*' },
-  'fullcolor-ascii': { id: 'fullcolor-ascii', idx: 7, label: 'Full Color ASCII', desc: 'Плотные глифы + 24-bit фон и передний план', sample: '█▓▒@#*+:', badge: 'FG+BG' },
-  pixel: { id: 'pixel', idx: 8, label: 'Pixel RGB', desc: 'Полноцветный рендер: ▀▄ 2×Y или чёткий HD', sample: '▀▄█░▒▓', badge: '24-BIT' },
-};
-
-export const RENDER_MODE_LIST: RenderModeMeta[] = Object.values(RENDER_MODES);
-
-export interface ColorModeMeta {
-  id: ColorModeId;
-  idx: number;
-  label: string;
-  en: string;
-  voidBg: RGB;
-  stops: string[];
-}
-
-export const COLOR_MODES: Record<ColorModeId, ColorModeMeta> = {
-  truecolor: { id: 'truecolor', idx: 0, label: 'TrueColor 24-bit', en: 'true color', voidBg: [6, 7, 9], stops: ['#12151b', '#6d707a', '#5f87a6', '#d8b87c', '#f4ede0'] },
-  ansi256: { id: 'ansi256', idx: 1, label: 'ANSI 256', en: 'xterm-256', voidBg: [0, 0, 0], stops: ['#080808', '#5f5f5f', '#87875f', '#d7875f', '#eeeeee'] },
-  ansi16: { id: 'ansi16', idx: 2, label: 'ANSI 16', en: 'ansi-16', voidBg: [0, 0, 0], stops: ['#000000', '#555555', '#aa5500', '#ffff55', '#ffffff'] },
-  mono: { id: 'mono', idx: 3, label: 'Монохром', en: 'monochrome', voidBg: [5, 5, 6], stops: ['#0b0c0e', '#3c4045', '#878b90', '#cfd2d4', '#f7f7f5'] },
-  amber: { id: 'amber', idx: 4, label: 'Янтарь P3', en: 'amber CRT', voidBg: [8, 5, 3], stops: ['#1a0e04', '#6b3b0e', '#c97818', '#ffb642', '#fff0be'] },
-  'cold-organic': { id: 'cold-organic', idx: 5, label: 'Холодная органика', en: 'cold organic', voidBg: [5, 8, 11], stops: ['#0c151d', '#2b4a59', '#618f96', '#b8d8d6', '#eef9f8'] },
-  biolum: { id: 'biolum', idx: 6, label: 'Биолюминесценция', en: 'biolum', voidBg: [4, 5, 12], stops: ['#0c0e29', '#2b1e66', '#1687a7', '#5fffe0', '#e6fff9'] },
-  thermal: { id: 'thermal', idx: 7, label: 'Термограмма', en: 'thermal IR', voidBg: [4, 2, 10], stops: ['#140836', '#69126e', '#cc2b52', '#ff9a2e', '#fff7cc'] },
-  sanguine: { id: 'sanguine', idx: 8, label: 'Сангвина', en: 'sanguine ink', voidBg: [9, 5, 6], stops: ['#1c0b0e', '#5c1a22', '#a83c38', '#d99a7e', '#f5e4d4'] },
-  mycelium: { id: 'mycelium', idx: 9, label: 'Мицелий', en: 'mycelium', voidBg: [6, 8, 5], stops: ['#12180e', '#3c4d2d', '#829448', '#d6d47a', '#f7f5d2'] },
-};
-
-export const COLOR_MODE_LIST: ColorModeMeta[] = Object.values(COLOR_MODES);
-
+// Exact order matching `palettes.rs::IRISES` (indices 0..21)
 export interface IrisMeta {
   id: string;
-  idx: number;
+  index: number;
   label: string;
-  group: 'entity' | 'masculine' | 'feminine';
+  group: 'jewel' | 'idealized' | 'organic';
   swatch: string;
   swatchAlt: string;
 }
 
-// Strict 1:1 index order matching `crates/uncanny-eye-core/src/palettes.rs` IRISES
 export const IRIS_LIST: IrisMeta[] = [
-  { id: 'ochre', idx: 0, label: 'Минеральная охра', group: 'entity', swatch: '#9c8b4e', swatchAlt: '#e8d686' },
-  { id: 'cephalopod', idx: 1, label: 'Каракатица', group: 'entity', swatch: '#6b9a95', swatchAlt: '#94eedb' },
-  { id: 'glaucous', idx: 2, label: 'Призрачный лёд', group: 'entity', swatch: '#84a2b8', swatchAlt: '#c4ecfa' },
-  { id: 'amber', idx: 3, label: 'Янтарный хищник', group: 'entity', swatch: '#d98f2b', swatchAlt: '#ffe47a' },
-  { id: 'crimson', idx: 4, label: 'Венозный рубин', group: 'entity', swatch: '#a6383a', swatchAlt: '#ffa87e' },
-  { id: 'violet', idx: 5, label: 'Абиссальный аметист', group: 'entity', swatch: '#8264a8', swatchAlt: '#f2b8f6' },
-  { id: 'emerald', idx: 6, label: 'Серный малахит', group: 'entity', swatch: '#529c72', swatchAlt: '#b0f8bc' },
-  { id: 'albino', idx: 7, label: 'Альбинос · жемчуг', group: 'entity', swatch: '#d9c0c2', swatchAlt: '#fcdce0' },
-  { id: 'steel', idx: 8, label: 'Ледяная сталь', group: 'masculine', swatch: '#4e86ba', swatchAlt: '#9ee8ff' },
-  { id: 'sapphire', idx: 9, label: 'Сапфир · рассвет', group: 'masculine', swatch: '#346cd6', swatchAlt: '#76f6ff' },
-  { id: 'honey', idx: 10, label: 'Медовый янтарь', group: 'masculine', swatch: '#cc8236', swatchAlt: '#ffe280' },
-  { id: 'rose-quartz', idx: 11, label: 'Розовый кварц', group: 'feminine', swatch: '#d16b92', swatchAlt: '#ffd4c4' },
-  { id: 'cerulean-aria', idx: 12, label: 'Лазурная ария', group: 'feminine', swatch: '#4080e0', swatchAlt: '#76f2ff' },
-  { id: 'wisteria-dusk', idx: 13, label: 'Глициния', group: 'feminine', swatch: '#8056d0', swatchAlt: '#ffa8e4' },
-  { id: 'verdant-mist', idx: 14, label: 'Изумрудная дымка', group: 'feminine', swatch: '#309e80', swatchAlt: '#c0ffb2' },
-  { id: 'sakura-amber', idx: 15, label: 'Сакура и янтарь', group: 'feminine', swatch: '#c44e76', swatchAlt: '#ffc68a' },
-  { id: 'honey-topaz', idx: 16, label: 'Медовый топаз', group: 'feminine', swatch: '#d68e2a', swatchAlt: '#fff292' },
-  { id: 'opal-silver', idx: 17, label: 'Опаловое серебро', group: 'feminine', swatch: '#98a6d0', swatchAlt: '#b0f2ff' },
-  { id: 'crimson-nocturne', idx: 18, label: 'Рубиновый ноктюрн', group: 'feminine', swatch: '#b82644', swatchAlt: '#ff9874' },
-  { id: 'shadow-amber', idx: 19, label: 'Теневой янтарь', group: 'masculine', swatch: '#b06c24', swatchAlt: '#ffda7c' },
-  { id: 'obsidian-jade', idx: 20, label: 'Обсидиановый нефрит', group: 'masculine', swatch: '#307e6c', swatchAlt: '#90f4ce' },
-  { id: 'ash-violet', idx: 21, label: 'Дымчатый аметист', group: 'masculine', swatch: '#705e94', swatchAlt: '#c4b2ff' },
-  { id: 'crimson-ember', idx: 22, label: 'Багровый уголь', group: 'masculine', swatch: '#a22430', swatchAlt: '#ff9262' },
-  { id: 'silver-wolf', idx: 23, label: 'Серебряный волк', group: 'masculine', swatch: '#8692a2', swatchAlt: '#d8ecfc' },
+  { id: 'sapphire', index: 0, label: 'Сапфир · рассвет', group: 'idealized', swatch: '#3d6fe0', swatchAlt: '#7af2ff' },
+  { id: 'steel', index: 1, label: 'Стальной лёд', group: 'idealized', swatch: '#5f87a6', swatchAlt: '#a8e4ff' },
+  { id: 'honey', index: 2, label: 'Медовый янтарь', group: 'idealized', swatch: '#c98232', swatchAlt: '#ffe9a8' },
+  { id: 'rose-quartz', index: 3, label: 'Розовый кварц', group: 'idealized', swatch: '#d16b92', swatchAlt: '#ffd0c4' },
+  { id: 'amethyst-rose', index: 4, label: 'Розовый аметист', group: 'idealized', swatch: '#9b5de5', swatchAlt: '#ffc6e8' },
+  { id: 'obsidian-silver', index: 5, label: 'Дымчатое серебро', group: 'idealized', swatch: '#6b707c', swatchAlt: '#e4e8f2' },
+  { id: 'ochre', index: 6, label: 'Минеральная охра', group: 'organic', swatch: '#9c8b4e', swatchAlt: '#f2dc98' },
+  { id: 'cephalopod', index: 7, label: 'Каракатица', group: 'organic', swatch: '#6b9a95', swatchAlt: '#d4f2d8' },
+  { id: 'glaucous', index: 8, label: 'Призрачный лёд', group: 'organic', swatch: '#84a2b8', swatchAlt: '#e0f2ff' },
+  { id: 'amber', index: 9, label: 'Янтарный хищник', group: 'organic', swatch: '#d98f2b', swatchAlt: '#ffe08a' },
+  { id: 'crimson', index: 10, label: 'Бархатный рубин', group: 'organic', swatch: '#b83242', swatchAlt: '#ff9d8c' },
+  { id: 'violet', index: 11, label: 'Абиссальный фиолет', group: 'organic', swatch: '#8264a8', swatchAlt: '#e2d0ff' },
+  { id: 'emerald', index: 12, label: 'Серный малахит', group: 'organic', swatch: '#529c72', swatchAlt: '#d4f8b4' },
+  { id: 'albino', index: 13, label: 'Жемчуг · альбинос', group: 'organic', swatch: '#d9c0c2', swatchAlt: '#fff4f2' },
+  { id: 'cerulean-aria', index: 14, label: 'Лазурная ария', group: 'jewel', swatch: '#4688e6', swatchAlt: '#8cf0ff' },
+  { id: 'wisteria-dusk', index: 15, label: 'Глициния', group: 'jewel', swatch: '#8a5fd6', swatchAlt: '#f7b2e6' },
+  { id: 'verdant-mist', index: 16, label: 'Изумрудная дымка', group: 'jewel', swatch: '#38a682', swatchAlt: '#c0ffb2' },
+  { id: 'sakura-amber', index: 17, label: 'Сакура и янтарь', group: 'jewel', swatch: '#c95276', swatchAlt: '#ffc68a' },
+  { id: 'honey-topaz', index: 18, label: 'Медовый топаз', group: 'jewel', swatch: '#dfa036', swatchAlt: '#fff292' },
+  { id: 'opal-silver', index: 19, label: 'Опаловое серебро', group: 'jewel', swatch: '#b2bed8', swatchAlt: '#b0f2ff' },
+  { id: 'crimson-nocturne', index: 20, label: 'Рубиновый ноктюрн', group: 'jewel', swatch: '#bd2b4a', swatchAlt: '#ff9874' },
+  { id: 'obsidian-jade', index: 21, label: 'Обсидиановый нефрит', group: 'idealized', swatch: '#357f6e', swatchAlt: '#98dec6' },
+  { id: 'celestial-jade', index: 22, label: 'Небесный нефрит', group: 'jewel', swatch: '#26947a', swatchAlt: '#a6fccc' },
+  { id: 'shadow-amber', index: 23, label: 'Теневой янтарь', group: 'idealized', swatch: '#b06c24', swatchAlt: '#ffda7c' },
+  { id: 'ash-violet', index: 24, label: 'Пепельный фиал', group: 'idealized', swatch: '#705e94', swatchAlt: '#c4b2ff' },
+  { id: 'crimson-ember', index: 25, label: 'Алый уголь', group: 'idealized', swatch: '#a22430', swatchAlt: '#ff9262' },
+  { id: 'silver-wolf', index: 26, label: 'Серебряный волк', group: 'idealized', swatch: '#8692a2', swatchAlt: '#d8ecfc' },
 ];
+export const IRISES = Object.fromEntries(IRIS_LIST.map((i) => [i.id, i]));
 
-export const IRISES: Record<string, IrisMeta> = Object.fromEntries(IRIS_LIST.map((x) => [x.id, x]));
-
-export interface OrganismMeta {
-  id: string;
-  idx: number;
-  label: string;
-  swatch: string;
-}
-
-export const ORGANISM_LIST: OrganismMeta[] = [
-  { id: 'abyssal', idx: 0, label: 'Абиссаль', swatch: '#878b91' },
-  { id: 'chitin', idx: 1, label: 'Хитин', swatch: '#7d6b56' },
-  { id: 'opal', idx: 2, label: 'Опал · хрящ', swatch: '#b8b2bc' },
-  { id: 'lichen', idx: 3, label: 'Лишайник', swatch: '#737d64' },
-  { id: 'obsidian', idx: 4, label: 'Обсидиан', swatch: '#4a4e54' },
-  { id: 'sanguine', idx: 5, label: 'Препарат', swatch: '#9c7874' },
+export const ORGANISM_LIST = [
+  { id: 'abyssal', index: 0, label: 'Абиссаль', swatch: '#878b91' },
+  { id: 'chitin', index: 1, label: 'Хитин', swatch: '#7d6b56' },
+  { id: 'opal', index: 2, label: 'Опал · хрящ', swatch: '#b8b2bc' },
+  { id: 'lichen', index: 3, label: 'Лишайник', swatch: '#737d64' },
+  { id: 'obsidian', index: 4, label: 'Обсидиан', swatch: '#4a4e54' },
+  { id: 'sanguine', index: 5, label: 'Препарат', swatch: '#9c7874' },
 ];
-export const ORGANISMS: Record<string, OrganismMeta> = Object.fromEntries(ORGANISM_LIST.map((x) => [x.id, x]));
+export const ORGANISMS = Object.fromEntries(ORGANISM_LIST.map((o) => [o.id, o]));
 
-export interface SkinMeta {
-  id: string;
-  idx: number;
+// Exact order matching `palettes.rs::SKINS` (indices 0..13)
+export const SKIN_LIST = [
+  { id: 'porcelain-white', index: 0, label: 'Фарфорово-белый', tier: 'экстрим · светлый', swatch: '#f6f0ef' },
+  { id: 'porcelain', index: 1, label: 'Фарфор', tier: 'очень светлый', swatch: '#edd7cc' },
+  { id: 'ivory-rose', index: 2, label: 'Кость · роза', tier: 'очень светлый', swatch: '#ecc8c0' },
+  { id: 'ivory', index: 3, label: 'Слоновая кость', tier: 'светлый', swatch: '#dfc0ac' },
+  { id: 'cool-alabaster', index: 4, label: 'Алебастр', tier: 'светлый', swatch: '#d6cbc6' },
+  { id: 'warm-peach', index: 5, label: 'Тёплый персик', tier: 'светлый', swatch: '#e0b89e' },
+  { id: 'warm-sand', index: 6, label: 'Тёплый песок', tier: 'средний', swatch: '#cfa482' },
+  { id: 'golden-honey', index: 7, label: 'Золотой мёд', tier: 'средний', swatch: '#c99870' },
+  { id: 'olive', index: 8, label: 'Оливковый', tier: 'средний', swatch: '#b89474' },
+  { id: 'bronze', index: 9, label: 'Бронза', tier: 'тёмный', swatch: '#926448' },
+  { id: 'espresso', index: 10, label: 'Эспрессо', tier: 'очень тёмный', swatch: '#523426' },
+  { id: 'deep-obsidian', index: 11, label: 'Почти чёрный', tier: 'экстрим · тёмный', swatch: '#241918' },
+  { id: 'stylized-black', index: 12, label: 'Оникс · чёрный', tier: 'стилизованный', swatch: '#14161c' },
+  { id: 'moonlight', index: 13, label: 'Лунный шёлк', tier: 'холодный', swatch: '#c8cddc' },
+  { id: 'deep-ebony', index: 14, label: 'Глубокий эбен', tier: 'очень тёмный', swatch: '#36241e' },
+  { id: 'near-black', index: 15, label: 'Угольно-чёрный', tier: 'экстрим · тёмный', swatch: '#1b1719' },
+];
+export const SKINS = Object.fromEntries(SKIN_LIST.map((s) => [s.id, s]));
+
+export const LASH_COLOR_LIST = [
+  { id: 'obsidian', index: 0, label: 'Обсидиан', swatch: '#14151c' },
+  { id: 'espresso', index: 1, label: 'Кофе', swatch: '#2b1b16' },
+  { id: 'ash', index: 2, label: 'Пепел', swatch: '#3d404a' },
+  { id: 'indigo', index: 3, label: 'Индиго', swatch: '#1c2040' },
+  { id: 'auburn', index: 4, label: 'Каштан', swatch: '#4a221c' },
+  { id: 'frost', index: 5, label: 'Серебро', swatch: '#bfc8d8' },
+];
+export const LASH_COLORS = Object.fromEntries(LASH_COLOR_LIST.map((l) => [l.id, l]));
+
+export const RENDER_MODE_LIST: {
+  id: RenderModeId;
   label: string;
   en: string;
-  swatch: string;
-}
-
-// Strict 1:1 index order matching `crates/uncanny-eye-core/src/palettes.rs` SKINS
-export const SKIN_LIST: SkinMeta[] = [
-  { id: 'porcelain-white', idx: 0, label: 'Фарфорово-белый', en: 'porcelain white', swatch: '#f6ecea' },
-  { id: 'porcelain', idx: 1, label: 'Очень светлый', en: 'porcelain', swatch: '#e6c4b4' },
-  { id: 'ivory-rose', idx: 2, label: 'Слоновая кость · роза', en: 'ivory rose', swatch: '#ecc8c0' },
-  { id: 'ivory', idx: 3, label: 'Слоновая кость', en: 'ivory', swatch: '#d8b49e' },
-  { id: 'warm-peach', idx: 4, label: 'Тёплый персик', en: 'warm peach', swatch: '#e0b89e' },
-  { id: 'cool-alabaster', idx: 5, label: 'Холодный алебастр', en: 'cool alabaster', swatch: '#d2c6c2' },
-  { id: 'warm-sand', idx: 6, label: 'Тёплый песок', en: 'warm sand', swatch: '#cfa482' },
-  { id: 'olive', idx: 7, label: 'Оливковый', en: 'olive', swatch: '#b89474' },
-  { id: 'golden-honey', idx: 8, label: 'Золотой мёд', en: 'golden honey', swatch: '#c99870' },
-  { id: 'bronze', idx: 9, label: 'Бронза', en: 'bronze', swatch: '#926448' },
-  { id: 'espresso', idx: 10, label: 'Эспрессо', en: 'espresso', swatch: '#5e3e2e' },
-  { id: 'deep-ebony', idx: 11, label: 'Очень тёмный', en: 'deep ebony', swatch: '#38251f' },
-  { id: 'near-black', idx: 12, label: 'Почти чёрный', en: 'near black', swatch: '#1c181a' },
-  { id: 'stylized-black', idx: 13, label: 'Стилизованный чёрный', en: 'stylized black', swatch: '#12151f' },
-  { id: 'moonlight', idx: 14, label: 'Лунный алебастр', en: 'moonlight', swatch: '#c8cddc' },
+  badge?: string;
+  desc: string;
+  sample: string;
+}[] = [
+  { id: 'ascii', label: 'Classic ASCII', en: 'classic', desc: 'Структурные контуры, волокна и светотень', sample: '.:-=+*#%@/|\\' },
+  { id: 'dense', label: 'Dense ASCII', en: 'dense', desc: 'Плотная 68-ступенчатая шкала полутонов', sample: ".'`:;Il!~+*#MW@" },
+  { id: 'punctuation', label: 'Punctuation', en: 'punct', desc: 'Только знаки препинания без букв и цифр', sample: ".,:;!~-_?/|()*%$@" },
+  { id: 'extended', label: 'Extended Symbols', en: 'unicode', desc: 'Unicode-глифы, ромбы, полутона и ♥', sample: '·≈─│◇◈◆♥░▒▓' },
+  { id: 'alphanumeric', label: 'Alphanumeric', en: 'alpha', desc: 'Оптически выверенная буквенно-цифровая шкала', sample: 'i1lrcvxuo028KMW' },
+  { id: 'etching', label: 'Etching / Hatching', en: 'etching', desc: 'Направленная штриховка медной гравюры', sample: ".,':;-_/\\|=+xX#" },
+  { id: 'custom', label: 'Custom Glyphs', en: 'custom', badge: 'СВОЙ', desc: 'Ваш набор символов с сортировкой плотности', sample: '@#$%&*+=-/\\|<>' },
+  { id: 'fullcolor-ascii', label: 'Full Color ASCII', en: 'ansi rgb', badge: 'RGB', desc: 'Двухслойный ANSI: цветной фон + глифы', sample: '.:;~=+*o#%@ + BG' },
+  { id: 'pixel', label: 'Pixel RGB', en: 'half-block', badge: '▀▄', desc: 'Полноцветный движок (▀/▄ или HD Smooth)', sample: '▀ ▄ █ TrueColor' },
 ];
-export const SKINS: Record<string, SkinMeta> = Object.fromEntries(SKIN_LIST.map((x) => [x.id, x]));
+export const RENDER_MODES = Object.fromEntries(RENDER_MODE_LIST.map((r) => [r.id, r])) as Record<
+  RenderModeId,
+  (typeof RENDER_MODE_LIST)[number]
+>;
 
-export interface LashColorMeta {
-  id: string;
-  idx: number;
+export const COLOR_MODE_LIST: {
+  id: ColorModeId;
   label: string;
-  swatch: string;
-}
-
-export const LASH_COLOR_LIST: LashColorMeta[] = [
-  { id: 'obsidian', idx: 0, label: 'Обсидиан', swatch: '#14151c' },
-  { id: 'espresso', idx: 1, label: 'Тёмный кофе', swatch: '#2b1b16' },
-  { id: 'ash', idx: 2, label: 'Пепельный', swatch: '#3d404a' },
-  { id: 'indigo', idx: 3, label: 'Ночной индиго', swatch: '#1c2040' },
-  { id: 'auburn', idx: 4, label: 'Каштан', swatch: '#4a221c' },
-  { id: 'frost', idx: 5, label: 'Серебро', swatch: '#bfc8d8' },
+  voidBg: [number, number, number];
+  stops: string[];
+}[] = [
+  { id: 'truecolor', label: 'TrueColor 24-bit', voidBg: [6, 7, 9], stops: ['#12151b', '#6d707a', '#5f87a6', '#d8b87c', '#f4ede0'] },
+  { id: 'ansi256', label: 'ANSI 256', voidBg: [0, 0, 0], stops: ['#080808', '#5f5f5f', '#87875f', '#d7875f', '#eeeeee'] },
+  { id: 'ansi16', label: 'ANSI 16', voidBg: [0, 0, 0], stops: ['#000000', '#555555', '#aa5500', '#ffff55', '#ffffff'] },
+  { id: 'mono', label: 'Монохром', voidBg: [5, 5, 6], stops: ['#0b0c0e', '#3c4045', '#878b90', '#cfd2d4', '#f7f7f5'] },
+  { id: 'amber', label: 'Янтарь P3', voidBg: [8, 5, 3], stops: ['#1a0e04', '#6b3b0e', '#c97818', '#ffb642', '#fff0be'] },
+  { id: 'cold-organic', label: 'Холодная органика', voidBg: [5, 8, 11], stops: ['#0c151d', '#2b4a59', '#618f96', '#b8d8d6', '#eef9f8'] },
+  { id: 'biolum', label: 'Биолюминесценция', voidBg: [4, 5, 12], stops: ['#0c0e29', '#2b1e66', '#1687a7', '#5fffe0', '#e6fff9'] },
+  { id: 'thermal', label: 'Термограмма', voidBg: [4, 2, 10], stops: ['#140836', '#69126e', '#cc2b52', '#ff9a2e', '#fff7cc'] },
+  { id: 'sanguine', label: 'Сангвина', voidBg: [9, 5, 6], stops: ['#1c0b0e', '#5c1a22', '#a83c38', '#d99a7e', '#f5e4d4'] },
+  { id: 'mycelium', label: 'Мицелий', voidBg: [6, 8, 5], stops: ['#12180e', '#3c4d2d', '#829448', '#d6d47a', '#f7f5d2'] },
 ];
-export const LASH_COLORS: Record<string, LashColorMeta> = Object.fromEntries(LASH_COLOR_LIST.map((x) => [x.id, x]));
+export const COLOR_MODES = Object.fromEntries(COLOR_MODE_LIST.map((c) => [c.id, c])) as Record<
+  ColorModeId,
+  (typeof COLOR_MODE_LIST)[number]
+>;
 
-export interface BackdropMeta {
+export const BACKDROP_LIST: {
   id: BackdropId;
-  idx: number;
   label: string;
   swatch: string;
-  rgb: RGB | null;
+  rgb: [number, number, number] | null;
+  halo?: [number, number, number];
+}[] = [
+  { id: 'auto', label: 'Авто', swatch: '#060709', rgb: null },
+  { id: 'obsidian', label: 'Тьма', swatch: '#030304', rgb: [3, 3, 4] },
+  { id: 'carbon', label: 'Графит', swatch: '#111319', rgb: [17, 19, 25] },
+  { id: 'midnight', label: 'Индиго', swatch: '#080d18', rgb: [8, 13, 24] },
+  { id: 'espresso', label: 'Уголь', swatch: '#130f0d', rgb: [19, 15, 13] },
+  { id: 'slate', label: 'Сланец', swatch: '#181e26', rgb: [24, 30, 38] },
+  { id: 'studio-halo', label: 'Ореол', swatch: '#232836', rgb: [8, 10, 14], halo: [42, 48, 64] },
+  { id: 'custom', label: 'Свой', swatch: '#1c2434', rgb: null },
+];
+export const BACKDROPS = Object.fromEntries(BACKDROP_LIST.map((b) => [b.id, b])) as Record<
+  BackdropId,
+  (typeof BACKDROP_LIST)[number]
+>;
+
+export function resolveBackdropRGB(
+  colorMode: ColorModeId,
+  backdrop: BackdropId,
+  customBg?: string,
+): [number, number, number] {
+  if (backdrop === 'custom' && customBg && /^#[0-9a-fA-F]{6}$/.test(customBg)) {
+    return [
+      parseInt(customBg.slice(1, 3), 16),
+      parseInt(customBg.slice(3, 5), 16),
+      parseInt(customBg.slice(5, 7), 16),
+    ];
+  }
+  return BACKDROPS[backdrop]?.rgb ?? COLOR_MODES[colorMode].voidBg;
 }
 
-export const BACKDROP_LIST: BackdropMeta[] = [
-  { id: 'auto', idx: 0, label: 'Авто', swatch: '#060709', rgb: null },
-  { id: 'obsidian', idx: 1, label: 'Тьма', swatch: '#030304', rgb: [3, 3, 4] },
-  { id: 'carbon', idx: 2, label: 'Графит', swatch: '#111319', rgb: [17, 19, 25] },
-  { id: 'midnight', idx: 3, label: 'Индиго', swatch: '#080d18', rgb: [8, 13, 24] },
-  { id: 'espresso', idx: 4, label: 'Уголь', swatch: '#130f0d', rgb: [19, 15, 13] },
-  { id: 'slate', idx: 5, label: 'Сланец', swatch: '#181e26', rgb: [24, 30, 38] },
-  { id: 'studio-halo', idx: 6, label: 'Ореол', swatch: 'radial-gradient(#2d3447, #080a0e)', rgb: [8, 10, 14] },
-  { id: 'custom', idx: 7, label: 'Свой', swatch: 'conic-gradient(#d8b87c,#7cb5e2,#c89be8,#d8b87c)', rgb: null },
-];
-export const BACKDROPS: Record<BackdropId, BackdropMeta> = Object.fromEntries(BACKDROP_LIST.map((x) => [x.id, x])) as Record<BackdropId, BackdropMeta>;
-
-export const BEHAVIOR_MODES: { id: BehaviorModeId; idx: number; label: string; en: string; desc: string }[] = [
-  { id: 'follow', idx: 0, label: 'Курсор', en: 'follow', desc: 'Следит за курсором, при паузе живёт сам' },
-  { id: 'auto', idx: 1, label: 'Автономно', en: 'auto', desc: 'Естественные самостоятельные саккады' },
-  { id: 'stare', idx: 2, label: 'В глаза', en: 'stare', desc: 'Удерживает пристальный прямой взгляд' },
-  { id: 'reading', idx: 3, label: 'Чтение', en: 'reading', desc: 'Движется по невидимым строкам' },
-  { id: 'scan', idx: 4, label: 'Скан', en: 'scan', desc: 'Методично осматривает горизонт' },
-  { id: 'manual', idx: 5, label: 'Ручной', en: 'manual', desc: 'Фиксирует заданную точку взгляда' },
+export const BEHAVIOR_MODES: { id: BehaviorModeId; label: string; desc: string }[] = [
+  { id: 'follow', label: 'Курсор', desc: 'Следит за курсором, при паузе живёт сам' },
+  { id: 'auto', label: 'Автономно', desc: 'Естественные самостоятельные саккады' },
+  { id: 'stare', label: 'В глаза', desc: 'Удерживает пристальный прямой взгляд' },
+  { id: 'reading', label: 'Чтение', desc: 'Движется по невидимым строкам' },
+  { id: 'scan', label: 'Скан', desc: 'Методично осматривает горизонт' },
+  { id: 'manual', label: 'Ручной', desc: 'Фиксирует заданную точку взгляда' },
 ];
 
-export const CELL_FILLS: { id: CellFillMode; idx: number; label: string; desc: string }[] = [
-  { id: 'void', idx: 0, label: 'Чистый', desc: 'Только символы на фоне' },
-  { id: 'veil', idx: 1, label: 'Вуаль', desc: 'Мягкая подложка для объёма' },
-  { id: 'solid', idx: 2, label: 'Плотный', desc: 'Двухцветный ANSI (фон + глиф)' },
+export const CELL_FILLS: { id: CellFillMode; label: string; desc: string }[] = [
+  { id: 'void', label: 'Чистый', desc: 'Только символы на фоне' },
+  { id: 'veil', label: 'Вуаль', desc: 'Мягкая подложка для объёма' },
+  { id: 'solid', label: 'Плотный', desc: 'Двухцветный ANSI (фон + глиф)' },
 ];
 
-export const PUPIL_SHAPES: { id: PupilShapeMode; idx: number; label: string }[] = [
-  { id: 'auto', idx: 0, label: 'Авто' },
-  { id: 'round', idx: 1, label: 'Круг' },
-  { id: 'slit', idx: 2, label: 'Щель' },
-  { id: 'heart', idx: 5, label: 'Сердце ♥' },
-  { id: 'diamond', idx: 3, label: 'Ромб' },
-  { id: 'w-bar', idx: 4, label: 'W-форма' },
-];
-
-export const CUSTOM_GLYPH_PRESETS: { label: string; glyphs: string }[] = [
+export const CUSTOM_GLYPH_PRESETS = [
   { label: 'Символы', glyphs: '@ # $ % & * + = - / \\ | ~ ^ < >' },
-  { label: 'Точки и знаки', glyphs: ' .,:;!~-=+*#%@' },
-  { label: 'Блоки', glyphs: ' ·░▒▓█' },
-  { label: 'Геометрия', glyphs: ' ·:-=+◇◈◆△▽○●' },
-  { label: 'Геном ACGT', glyphs: ' .:acgtACGT#*@' },
-  { label: 'HEX', glyphs: ' .:0123456789ABCDEF' },
-  { label: 'Бинарный', glyphs: ' ·01' },
+  { label: 'Точки', glyphs: '.,:;!~-=+*#%@' },
+  { label: 'Блоки', glyphs: '·░▒▓█' },
+  { label: 'Геометрия', glyphs: '·:-=+◇◈◆△▽○●' },
+  { label: 'Сердца', glyphs: '·.:~=+*♡♥◆●' },
+  { label: 'Геном ACGT', glyphs: '.:acgtACGT#*@' },
+  { label: 'HEX', glyphs: '.:0123456789ABCDEF' },
 ];
 
-export const HEART_COLOR_SWATCHES = ['#ff2a7a', '#ff4d6d', '#e11d48', '#f472b6', '#c084fc', '#fb7185', '#ff6b35', '#facc15'];
-
-export const ACTIVITY_LABELS: string[] = [
-  'пробуждается',
-  'следит за курсором',
-  'спокойно наблюдает',
-  'автономное наблюдение',
-  'смотрит прямо на вас',
-  'читает невидимые строки',
-  'сканирует пространство',
-  'удерживает направление',
-  'замер в шоке',
-  'напряжённый взгляд',
-  'удерживает цель',
-  'отводит взгляд',
-  'мягко удерживает взгляд',
-  'влюблённо любуется',
-  'тихо опустил взгляд',
-  'тревожно озирается',
-  'сфокусирован',
-  'видит сны · REM',
-  'тяжело дремлет',
-  'осматривается',
-];
-
-export const DEFAULT_CONFIG: EyeConfig = {
-  anatomy: 'feminine',
-  anatomyParams: cloneAnatomyParams(),
-  syncAnatomyLook: true,
-
-  emotion: 'neutral',
-  intensity: 0.9,
-  autoReturn: false,
-
-  behavior: 'follow',
-  renderMode: 'pixel',
-  customGlyphs: ' .,:;-~=+*#%@',
-  customGlyphsAutoSort: true,
-  customGlyphsInvert: false,
-  customGlyphsContours: true,
-
-  pixelMode: 'halfblock',
-  pixelAA: true,
-  pixelDither: true,
-  pixelGrid: false,
-
-  colorMode: 'truecolor',
-  cellFill: 'veil',
-  backdrop: 'auto',
-  customBg: '#060709',
-
-  iris: 'cerulean-aria',
-  organism: 'abyssal',
-  skin: 'porcelain',
-  skinAdjust: {
-    hueShift: 0,
-    brightness: 1.0,
-    saturation: 1.0,
-    temperature: 0.0,
-    useCustom: false,
-    customBase: '#dab4a6',
-  },
-  lashColor: 'obsidian',
-  useCustomLash: false,
-  customLash: '#141016',
-
-  brightness: 1.0,
-  contrast: 1.0,
-  saturation: 1.0,
-  reflections: 1.0,
-  detail: 1.0,
-  light: 0.58,
-  pupilScale: 1.0,
-
-  speed: 1.0,
-  blinkRate: 1.0,
-  organicity: 0.78,
-  smoothness: 1.0,
-
-  showFilaments: true,
-  showSpores: true,
-
-  zoom: 1.0,
-  density: 1.0,
-  seed: 2026,
-
-  loveDilation: {
-    maxSize: 0.82,
-    intensity: 1.0,
-  },
-  heartPupil: {
-    enabled: true,
-    size: 0.56,
-    color: '#ff2a7a',
-    intensity: 1.0,
-    glowIntensity: 1.2,
-    pulseSpeed: 1.35,
-    pulseAmount: 0.12,
-  },
-  rageSlit: {
-    humanEnabled: true,
-    intensity: 1.0,
-  },
-};
+export const HEART_COLOR_SWATCHES = ['#ff4c94', '#ff2e63', '#ff7eb6', '#e056fd', '#ff6b6b', '#ffd166', '#5ef2d6', '#ffffff'];
 
 export const BUILTIN_PRESETS: EyePreset[] = [
-  {
-    id: 'fem-cerulean',
-    label: 'Лазурная ария',
-    en: 'v3 Signature',
-    builtin: true,
-    patch: { anatomy: 'feminine', iris: 'cerulean-aria', skin: 'porcelain', emotion: 'neutral', lashColor: 'obsidian', renderMode: 'pixel', colorMode: 'truecolor' },
-  },
-  {
-    id: 'fem-strongly-love',
-    label: 'Сакура · Влюблённость',
-    en: 'Heart Pupil',
-    builtin: true,
-    patch: { anatomy: 'feminine', iris: 'wisteria-dusk', skin: 'ivory-rose', emotion: 'strongly-in-love', intensity: 1.0, renderMode: 'pixel', colorMode: 'truecolor' },
-  },
-  {
-    id: 'fem-porcelain-opal',
-    label: 'Фарфор · Опал',
-    en: 'Porcelain White',
-    builtin: true,
-    patch: { anatomy: 'feminine', iris: 'opal-silver', skin: 'porcelain-white', emotion: 'neutral', lashColor: 'indigo', renderMode: 'pixel', colorMode: 'truecolor' },
-  },
-  {
-    id: 'fem-obsidian-ruby',
-    label: 'Ночной рубин',
-    en: 'Stylized Black',
-    builtin: true,
-    patch: { anatomy: 'feminine', iris: 'crimson-nocturne', skin: 'stylized-black', emotion: 'love', intensity: 0.95, lashColor: 'frost', renderMode: 'pixel', colorMode: 'truecolor' },
-  },
-  {
-    id: 'masc-steel-hunter',
-    label: 'Северная сталь',
-    en: 'v2 Signature',
-    builtin: true,
-    patch: { anatomy: 'masculine', iris: 'steel', skin: 'porcelain', emotion: 'neutral', lashColor: 'obsidian', renderMode: 'pixel', colorMode: 'truecolor' },
-  },
-  {
-    id: 'masc-rage-slit',
-    label: 'Янтарный гнев',
-    en: 'Cat Slit Rage',
-    builtin: true,
-    patch: { anatomy: 'masculine', iris: 'shadow-amber', skin: 'ivory', emotion: 'rage', intensity: 1.0, renderMode: 'pixel', colorMode: 'truecolor' },
-  },
-  {
-    id: 'masc-ebony-jade',
-    label: 'Эбен · Нефрит',
-    en: 'Near Black',
-    builtin: true,
-    patch: { anatomy: 'masculine', iris: 'obsidian-jade', skin: 'near-black', emotion: 'focus', intensity: 0.95, renderMode: 'pixel', colorMode: 'truecolor' },
-  },
-  {
-    id: 'masc-love-dilate',
-    label: 'Сапфир · Нежность',
-    en: 'Deep Dilation',
-    builtin: true,
-    patch: { anatomy: 'masculine', iris: 'sapphire', skin: 'cool-alabaster', emotion: 'love', intensity: 1.0, renderMode: 'pixel', colorMode: 'truecolor' },
-  },
-  {
-    id: 'ent-abyssal',
-    label: 'Абиссаль · Охра',
-    en: 'Organism',
-    builtin: true,
-    patch: { anatomy: 'entity', iris: 'ochre', organism: 'abyssal', emotion: 'neutral', renderMode: 'pixel', colorMode: 'truecolor' },
-  },
-  {
-    id: 'ent-biolum-ascii',
-    label: 'Био-ASCII',
-    en: 'Terminal Biolum',
-    builtin: true,
-    patch: { anatomy: 'entity', iris: 'cephalopod', organism: 'opal', emotion: 'focus', renderMode: 'extended', colorMode: 'biolum', cellFill: 'veil' },
-  },
-  {
-    id: 'ent-crimson-rage',
-    label: 'Обсидиан · Рубин',
-    en: 'Predator Rage',
-    builtin: true,
-    patch: { anatomy: 'entity', iris: 'crimson', organism: 'obsidian', emotion: 'rage', intensity: 1.0, renderMode: 'pixel', colorMode: 'truecolor' },
-  },
-  {
-    id: 'fem-amber-crt',
-    label: 'Янтарный CRT',
-    en: 'Dense ASCII',
-    builtin: true,
-    patch: { anatomy: 'feminine', iris: 'cerulean-aria', skin: 'porcelain', emotion: 'neutral', renderMode: 'dense', colorMode: 'amber', cellFill: 'void' },
-  },
+  { id: 'fem-cerulean', name: 'Лазурная ария', subtitle: 'v3 · Кость-роза · сапфир', anatomy: 'feminine', builtIn: true, swatch: ['#ecc8c0', '#4688e6'], emotion: 'neutral', iris: 'cerulean-aria', skin: 'ivory-rose', colorMode: 'truecolor' },
+  { id: 'fem-wisteria', name: 'Фарфор · Глициния', subtitle: 'Белый фарфор · аметист', anatomy: 'feminine', builtIn: true, swatch: ['#f6f0ef', '#8a5fd6'], emotion: 'neutral', iris: 'wisteria-dusk', skin: 'porcelain-white', colorMode: 'truecolor' },
+  { id: 'fem-heart-sakura', name: 'Влюблённая сакура', subtitle: 'Сердце-зрачок · сакура', anatomy: 'feminine', builtIn: true, swatch: ['#ff4c94', '#c95276'], emotion: 'strongly-in-love', iris: 'sakura-amber', skin: 'ivory-rose', colorMode: 'truecolor' },
+  { id: 'fem-onyx-topaz', name: 'Оникс и топаз', subtitle: 'Чёрная кожа · золото', anatomy: 'feminine', builtIn: true, swatch: ['#14161c', '#dfa036'], emotion: 'neutral', iris: 'honey-topaz', skin: 'stylized-black', colorMode: 'truecolor' },
+  { id: 'masc-steel', name: 'Стальной охотник', subtitle: 'v2 · Фарфор · лёд', anatomy: 'masculine', builtIn: true, swatch: ['#edd7cc', '#5f87a6'], emotion: 'neutral', iris: 'steel', skin: 'porcelain', colorMode: 'truecolor' },
+  { id: 'masc-wolf', name: 'Янтарный волк', subtitle: 'v2 · Кость · янтарь', anatomy: 'masculine', builtIn: true, swatch: ['#dfc0ac', '#d98f2b'], emotion: 'neutral', iris: 'amber', skin: 'ivory', colorMode: 'truecolor' },
+  { id: 'masc-jade', name: 'Изумрудный клинок', subtitle: 'Оливка · нефрит · фокус', anatomy: 'masculine', builtIn: true, swatch: ['#b89474', '#357f6e'], emotion: 'focus', iris: 'obsidian-jade', skin: 'olive', colorMode: 'truecolor' },
+  { id: 'masc-rage-crimson', name: 'Багровая ярость', subtitle: 'Обсидиан · щель · рубин', anatomy: 'masculine', builtIn: true, swatch: ['#241918', '#b83242'], emotion: 'rage', iris: 'crimson', skin: 'deep-obsidian', colorMode: 'truecolor' },
+  { id: 'ent-abyssal', name: 'Образец 1977', subtitle: 'Абиссаль · охра', anatomy: 'entity', builtIn: true, swatch: ['#878b91', '#9c8b4e'], emotion: 'neutral', iris: 'ochre', organism: 'abyssal', colorMode: 'truecolor' },
+  { id: 'ent-cephalopod', name: 'Каракатица · W', subtitle: 'Опал · W-зрачок', anatomy: 'entity', builtIn: true, swatch: ['#b8b2bc', '#6b9a95'], emotion: 'neutral', iris: 'cephalopod', organism: 'opal', pupilShape: 'w-bar', colorMode: 'truecolor' },
+  { id: 'ent-biolum', name: 'Биолюминесцент', subtitle: 'Индиго · щель · охота', anatomy: 'entity', builtIn: true, swatch: ['#2b1e66', '#5fffe0'], emotion: 'hunt', iris: 'cephalopod', organism: 'obsidian', pupilShape: 'slit', colorMode: 'biolum' },
+  { id: 'ent-specimen', name: 'Офорт · Препарат', subtitle: 'Воск · гравюра · ромб', anatomy: 'entity', builtIn: true, swatch: ['#9c7874', '#b83242'], emotion: 'neutral', iris: 'crimson', organism: 'sanguine', pupilShape: 'diamond', renderMode: 'etching', colorMode: 'truecolor' },
+  // Merged from 180-frames-best-eye & 2nd-best-eye-v4-2nd-try
+  { id: 'fem-golden-lynx', name: 'Золотая рысь', subtitle: '180fps · Охота · щель', anatomy: 'feminine', builtIn: true, swatch: ['#e0b89e', '#b06c24'], emotion: 'hunt', iris: 'shadow-amber', skin: 'warm-peach', colorMode: 'truecolor' },
+  { id: 'fem-celestial-jade', name: 'Небесный нефрит', subtitle: 'Лунный шёлк · нефрит', anatomy: 'feminine', builtIn: true, swatch: ['#c8cddc', '#26947a'], emotion: 'neutral', iris: 'celestial-jade', skin: 'moonlight', colorMode: 'truecolor' },
+  { id: 'fem-velvet-heart', name: 'Алый бархат ♥', subtitle: '4th-v4 · Контур сердца', anatomy: 'feminine', builtIn: true, swatch: ['#bd2b4a', '#ff4c94'], emotion: 'strongly-in-love', iris: 'cerulean-aria', skin: 'ivory-rose', colorMode: 'truecolor', patch: { heart: { ...DEFAULT_HEART_CONFIG, darkRim: 0.95 } } },
+  { id: 'masc-silver-wolf', name: 'Серебряный волк', subtitle: '2nd-v4 · Холод · охота', anatomy: 'masculine', builtIn: true, swatch: ['#d6cbc6', '#8692a2'], emotion: 'hunt', iris: 'silver-wolf', skin: 'cool-alabaster', colorMode: 'truecolor' },
+  { id: 'masc-ash-ebony', name: 'Пепел и эбен', subtitle: '2nd-v4 · Эбен · фиал', anatomy: 'masculine', builtIn: true, swatch: ['#36241e', '#705e94'], emotion: 'focus', iris: 'ash-violet', skin: 'deep-ebony', colorMode: 'truecolor' },
+  { id: 'ent-ascii-amber', name: 'Терминал 1977', subtitle: 'Classic ASCII · янтарь', anatomy: 'entity', builtIn: true, swatch: ['#1a1206', '#f2b14c'], emotion: 'neutral', iris: 'ochre', organism: 'abyssal', renderMode: 'ascii', colorMode: 'amber' },
 ];
 
-export function hexToRgb(hex: string, fallback: RGB = [6, 7, 9]): [number, number, number] {
-  const clean = hex.replace('#', '').trim();
-  if (clean.length === 3) {
-    const r = parseInt(clean[0] + clean[0], 16);
-    const g = parseInt(clean[1] + clean[1], 16);
-    const b = parseInt(clean[2] + clean[2], 16);
-    return Number.isNaN(r) ? [fallback[0], fallback[1], fallback[2]] : [r, g, b];
-  }
-  if (clean.length === 6) {
-    const r = parseInt(clean.slice(0, 2), 16);
-    const g = parseInt(clean.slice(2, 4), 16);
-    const b = parseInt(clean.slice(4, 6), 16);
-    return Number.isNaN(r) ? [fallback[0], fallback[1], fallback[2]] : [r, g, b];
-  }
-  return [fallback[0], fallback[1], fallback[2]];
-}
-
-export function resolveVoidBgRGB(config: Pick<EyeConfig, 'colorMode' | 'backdrop' | 'customBg'>): [number, number, number] {
-  if (config.backdrop === 'custom') return hexToRgb(config.customBg, [6, 7, 9]);
-  const b = BACKDROPS[config.backdrop];
-  if (b && b.rgb) return [b.rgb[0], b.rgb[1], b.rgb[2]];
-  const v = COLOR_MODES[config.colorMode].voidBg;
-  return [v[0], v[1], v[2]];
-}
-
-const INK_ORDER = " .'`^\",:;Il!i><~+_-?][}{1)(|/tfjrxnuvczXYUJCLQ0OZmwqpdbkhao*#MW&8%B@$·░▒▓█◇◈◆○●♥";
-
-export function compileCustomRamp(raw: string, autoSort: boolean): string[] {
-  const stripped = raw.replace(/\s+/g, '');
-  const uniq = Array.from(new Set(Array.from(stripped)));
-  if (uniq.length === 0) return [' ', '.', ':', '-', '=', '+', '*', '#', '%', '@'];
-  const list = [' ', ...uniq];
-  if (!autoSort) return list;
-  const weight = (ch: string) => {
-    const i = INK_ORDER.indexOf(ch);
-    return i >= 0 ? i : 40 + (ch.charCodeAt(0) % 25);
-  };
-  return list.sort((a, b) => weight(a) - weight(b));
-}
-
-export const CLI_COMPLETIONS: string[] = [
+export const CLI_COMPLETIONS = [
   'help',
-  'status',
-  'blink',
-  'double-blink',
-  'tear',
-  'startle',
-  'poke',
-  'reboot',
-  'clear',
-  'reset',
-  'api',
-  'snapshot',
-  'export ansi',
-  'export ansi256',
-  'export text',
-  'export json',
   'anatomy entity',
   'anatomy masculine',
   'anatomy feminine',
@@ -725,57 +546,47 @@ export const CLI_COMPLETIONS: string[] = [
   'emotion sleepy',
   'emotion hunt',
   'emotion dream',
-  'render pixel',
   'render ascii',
   'render dense',
-  'render punctuation',
   'render extended',
-  'render alphanumeric',
   'render etching',
   'render fullcolor-ascii',
-  'render custom',
+  'render pixel',
+  'pixel hd',
+  'pixel halfblock',
   'color truecolor',
-  'color ansi256',
-  'color ansi16',
-  'color mono',
-  'color amber',
-  'color cold-organic',
   'color biolum',
   'color thermal',
-  'color sanguine',
-  'color mycelium',
-  'fill void',
-  'fill veil',
-  'fill solid',
+  'color amber',
+  'color mono',
   'skin porcelain-white',
-  'skin porcelain',
-  'skin ivory-rose',
-  'skin warm-peach',
-  'skin olive',
-  'skin bronze',
-  'skin espresso',
-  'skin deep-ebony',
-  'skin near-black',
+  'skin deep-obsidian',
   'skin stylized-black',
-  'skin moonlight',
+  'skin ivory-rose',
+  'skin-reset',
   'pupil auto',
   'pupil round',
   'pupil slit',
   'pupil heart',
-  'pupil diamond',
   'pupil w-bar',
-  'behavior follow',
-  'behavior auto',
-  'behavior stare',
-  'behavior reading',
-  'behavior scan',
-  'behavior manual',
+  'pupil diamond',
+  'heart on',
+  'heart off',
+  'heart size 0.65',
+  'heart glow 1.4',
   'look left',
   'look right',
   'look up',
   'look down',
   'look center',
-  'seed 2026',
-  'intensity 1',
-  'intensity 0.5',
+  'blink',
+  'blink double',
+  'tear',
+  'startle',
+  'seed 1977',
+  'snapshot',
+  'ansi',
+  'text',
+  'api',
+  'reset',
 ];

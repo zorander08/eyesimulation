@@ -1,379 +1,424 @@
-import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
-import {
-  ACTIVITY_LABELS,
-  loadWasmExports,
-  resolveVoidBgRGB,
-  WasmEyeHandle,
-  type ColorModeId,
-  type EyeController,
-  type EyeTelemetry,
-} from '../eye';
+import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
+import { BACKDROPS, resolveBackdropRGB, type EyeController, type EyeTelemetry } from '../eye';
+import { clearGlyphAtlasCache, compileCustomRamp, getGlyphAtlas } from '../eye/glyphAtlas';
+import { WebGL2Blitter } from '../eye/webglBlitter';
 
 export interface EyeCanvasHandle {
-  canvas: HTMLCanvasElement | null;
-  exportANSI(mode?: ColorModeId): string;
-  exportText(): string;
+  readonly canvas: HTMLCanvasElement | null;
 }
 
 interface EyeCanvasProps {
   controller: EyeController;
-  powered?: boolean;
-  interactive?: boolean;
   onTelemetry?: (t: EyeTelemetry) => void;
   className?: string;
 }
 
-const CHAR_CACHE = new Map<number, string>();
-function codePointToChar(cp: number): string {
-  if (cp < 128) return String.fromCharCode(cp);
-  let s = CHAR_CACHE.get(cp);
-  if (!s) {
-    s = String.fromCodePoint(cp);
-    CHAR_CACHE.set(cp, s);
-  }
-  return s;
-}
+const RING_LEN = 120;
+const BUDGET_180_MS = 1000 / 180; // 5.556 ms
 
+/**
+ * High-refresh (60 / 120 / 144 / 180 / 240+ Hz) display host for the Rust/WASM engine.
+ * - Uncapped rAF timing & accurate delta-time accumulation (from `180-frames-best-eye`).
+ * - Primary path: WebGL2 GPU blitter (RGBA pixel texture + R8 monospace glyph atlas, zero `fillText`).
+ * - Fallback / selectable path: Rust/WASM `composite_ascii` + single Canvas2D `putImageData`.
+ * - Separately reports display-paced rAF FPS, renderer processing FPS (1000/avgMs), and p95 frame time.
+ */
 export const EyeCanvas = forwardRef<EyeCanvasHandle, EyeCanvasProps>(function EyeCanvas(
-  { controller, powered = true, interactive = true, onTelemetry, className = '' },
+  { controller, onTelemetry, className = '' },
   ref,
 ) {
   const hostRef = useRef<HTMLDivElement>(null);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-  const handleRef = useRef<WasmEyeHandle | null>(null);
+  const glCanvasRef = useRef<HTMLCanvasElement>(null);
+  const c2dCanvasRef = useRef<HTMLCanvasElement>(null);
+  const activeBackendRef = useRef<'webgl2' | 'atlas-2d'>('atlas-2d');
   const sizeRef = useRef({ w: 960, h: 600 });
   const zoomSmoothRef = useRef(controller.getConfig().zoom);
-  const poweredRef = useRef(powered);
-  poweredRef.current = powered;
-  const telemetryCbRef = useRef(onTelemetry);
-  telemetryCbRef.current = onTelemetry;
-  const [ready, setReady] = useState(false);
+  const onTelemetryRef = useRef(onTelemetry);
+  onTelemetryRef.current = onTelemetry;
 
-  useImperativeHandle(ref, () => ({
-    get canvas() {
-      return canvasRef.current;
-    },
-    exportANSI: (mode) => handleRef.current?.exportANSI(mode ?? controller.getConfig().colorMode) ?? '',
-    exportText: () => handleRef.current?.exportText() ?? '',
-  }));
+  useImperativeHandle(
+    ref,
+    () => ({
+      get canvas() {
+        return activeBackendRef.current === 'webgl2' ? glCanvasRef.current : c2dCanvasRef.current;
+      },
+    }),
+    [],
+  );
 
   useEffect(() => {
-    let cancelled = false;
-    let raf = 0;
-    const host = hostRef.current!;
-    const canvas = canvasRef.current!;
-    const ctx = canvas.getContext('2d', { alpha: false })!;
+    const host = hostRef.current;
+    const glCanvas = glCanvasRef.current;
+    const c2dCanvas = c2dCanvasRef.current;
+    if (!host || !glCanvas || !c2dCanvas) return;
 
-    const rect = host.getBoundingClientRect();
-    if (rect.width > 0 && rect.height > 0) {
-      sizeRef.current = { w: rect.width, h: rect.height };
-    }
-
-    let autoQuality = 1;
-    let lastModeKey = '';
-    let accMs = 0;
-    let accFrames = 0;
-    let lastStatAt = 0;
-    let fps = 60;
-    let offCanvas: HTMLCanvasElement | null = null;
-    let offCtx: CanvasRenderingContext2D | null = null;
+    const blitter = WebGL2Blitter.create(glCanvas);
+    const ctx = c2dCanvas.getContext('2d', { alpha: false });
+    const offCanvas = document.createElement('canvas');
+    const offCtx = offCanvas.getContext('2d');
     let offImg: ImageData | null = null;
 
-    const ro = new ResizeObserver(([entry]) => {
-      sizeRef.current = { w: entry.contentRect.width, h: entry.contentRect.height };
-      autoQuality = 1;
-      accMs = 0;
-      accFrames = 0;
-    });
+    const ensureOff = (w: number, h: number): ImageData | null => {
+      if (!offCtx || w <= 0 || h <= 0) return null;
+      if (offCanvas.width !== w || offCanvas.height !== h || !offImg) {
+        offCanvas.width = w;
+        offCanvas.height = h;
+        offImg = offCtx.createImageData(w, h);
+      }
+      return offImg;
+    };
+
+    const setVisibleBackend = (b: 'webgl2' | 'atlas-2d') => {
+      if (activeBackendRef.current !== b) {
+        activeBackendRef.current = b;
+      }
+      const glVis = b === 'webgl2' ? 'block' : 'none';
+      const c2dVis = b === 'atlas-2d' ? 'block' : 'none';
+      if (glCanvas.style.display !== glVis) glCanvas.style.display = glVis;
+      if (c2dCanvas.style.display !== c2dVis) c2dCanvas.style.display = c2dVis;
+    };
+    setVisibleBackend(blitter ? 'webgl2' : 'atlas-2d');
+
+    const updateSize = () => {
+      const r = host.getBoundingClientRect();
+      if (r.width >= 10 && r.height >= 10) {
+        sizeRef.current = { w: Math.round(r.width), h: Math.round(r.height) };
+      }
+    };
+    updateSize();
+    const ro = new ResizeObserver(updateSize);
     ro.observe(host);
 
-    loadWasmExports().then((ex) => {
-      if (cancelled) return;
-      const wasm = new WasmEyeHandle(ex, controller.getConfig().seed);
-      handleRef.current = wasm;
-      wasm.syncConfig(controller.getEffectiveConfig(), false);
-
-      controller.attachHooks({
-        blink: (d, s, dbl) => wasm.blink(d, s, dbl),
-        reboot: () => wasm.reboot(),
-        triggerTear: () => wasm.triggerTear(),
-        flinch: (a, ar) => wasm.flinch(a, ar),
-        pulseEmotion: (em, st, dec) => wasm.pulseEmotion(em, st, dec),
-        noticeCursor: (y, p) => wasm.noticeCursor(y, p),
-        noticeTyping: (len) => wasm.noticeTyping(len),
-        lookAt: (y, p, dur, pin) => wasm.lookAt(y, p, dur, pin),
-        clearGaze: () => wasm.clearGaze(),
-        setPaused: (paused) => wasm.setPaused(paused),
-        reseed: (seed) => wasm.reseed(seed),
-        exportANSI: (mode) => wasm.exportANSI(mode),
-        exportText: () => wasm.exportText(),
+    // Refresh pre-rasterized glyph atlas once webfonts settle (from `180-frames-best-eye`)
+    let fontGen = 0;
+    let alive = true;
+    if (typeof document !== 'undefined' && document.fonts?.ready) {
+      document.fonts.ready.then(() => {
+        if (!alive) return;
+        clearGlyphAtlasCache();
+        fontGen += 1;
       });
-      setReady(true);
+    }
 
-      let lastRender = performance.now();
+    let raf = 0;
+    let lastRender = performance.now();
+    let lastStatAt = lastRender;
+    let rafFrames = 0;
+    let rafAccumSec = 0;
+    let displayFps = 60;
+    let autoQuality = 1.0;
+    let hdScale = 1.0;
+    let lastModeKey = '';
 
-      const loop = (now: number) => {
-        if (cancelled) return;
-        raf = requestAnimationFrame(loop);
-        if (!poweredRef.current) {
-          lastRender = now;
-          return;
-        }
-        const elapsed = now - lastRender;
-        if (elapsed < 14.5) return;
-        const dt = Math.min(0.08, elapsed / 1000);
-        lastRender = now;
+    const ringTotal = new Float32Array(RING_LEN);
+    const ringWasm = new Float32Array(RING_LEN);
+    const ringBlit = new Float32Array(RING_LEN);
+    const sortBuf = new Float32Array(RING_LEN);
+    let ringIdx = 0;
+    let ringCount = 0;
+    let adaptTimer = 0;
 
-        const { w, h } = sizeRef.current;
-        if (w < 40 || h < 40) return;
+    const loop = (now: number) => {
+      raf = requestAnimationFrame(loop);
+      const cfg = controller.getEffectiveConfig();
 
-        const tStart = performance.now();
-        const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
-        const cw = Math.round(w * dpr);
-        const ch = Math.round(h * dpr);
-        if (canvas.width !== cw || canvas.height !== ch) {
-          canvas.width = cw;
-          canvas.height = ch;
-        }
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      // Optional FPS cap (0 = uncapped, up to ~360 Hz for 180/240 Hz monitors without losing dt!)
+      const elapsedMs = now - lastRender;
+      const minIntervalMs = cfg.fpsCap > 0 ? 1000 / cfg.fpsCap - 0.35 : 2.6;
+      if (elapsedMs < minIntervalMs) return;
 
-        const cfg = controller.getEffectiveConfig();
-        zoomSmoothRef.current += (cfg.zoom - zoomSmoothRef.current) * (1 - Math.exp(-Math.min(0.05, dt) / 0.14));
-        wasm.setNearFocus(Math.min(1, Math.max(0, (zoomSmoothRef.current - 1) * 1.4)));
-        wasm.syncConfig(cfg, false);
+      const rawDt = elapsedMs * 0.001;
+      lastRender = now;
+      const dt = Math.min(0.05, Math.max(0.0005, rawDt));
 
-        const isPixel = cfg.renderMode === 'pixel';
-        const modeKey = `${cfg.renderMode}:${cfg.pixelMode}`;
-        if (modeKey !== lastModeKey) {
-          lastModeKey = modeKey;
-          autoQuality = 1;
-          accMs = 0;
-          accFrames = 0;
-        }
+      const { w, h } = sizeRef.current;
+      if (w < 16 || h < 16) return;
 
-        const invDensity = 1 / Math.max(0.5, Math.min(2.0, cfg.density));
-        let cellW: number;
-        let cellH: number;
-        if (isPixel && cfg.pixelMode === 'hd') {
-          const base = Math.max(2.6, Math.min(4.2, w / 290));
-          cellW = base * invDensity * autoQuality;
-          cellH = cellW;
-        } else if (isPixel) {
-          const base = Math.max(3.4, Math.min(5.2, w / 245));
-          cellW = base * invDensity * autoQuality;
-          cellH = cellW * 1.92;
-        } else {
-          const base = Math.max(5.0, Math.min(7.6, w / 165));
-          cellW = base * invDensity * autoQuality;
-          cellH = cellW * 1.66;
-        }
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.75);
+      const cw = Math.max(1, Math.round(w * dpr));
+      const ch = Math.max(1, Math.round(h * dpr));
 
-        const cols = Math.max(24, Math.min(460, Math.floor(w / cellW)));
-        const rows = Math.max(12, Math.min(300, Math.floor(h / cellH)));
-        const ox = (w - cols * cellW) * 0.5;
-        const oy = (h - rows * cellH) * 0.5;
+      zoomSmoothRef.current += (cfg.zoom - zoomSmoothRef.current) * (1 - Math.exp(-dt / 0.14));
+      controller.setNearFocus(Math.min(1, Math.max(0, (zoomSmoothRef.current - 1) * 1.4)));
 
-        wasm.stepAndRender(dt, cols, rows, w, h, cellW, cellH, zoomSmoothRef.current);
+      const modeKey = `${cfg.renderMode}:${cfg.pixelMode}:${cfg.adaptiveQuality ? 1 : 0}`;
+      if (modeKey !== lastModeKey) {
+        lastModeKey = modeKey;
+        autoQuality = 1.0;
+        hdScale = 1.0;
+        controller.setHdScale(1.0);
+        ringIdx = 0;
+        ringCount = 0;
+      }
 
-        const vbg = resolveVoidBgRGB(cfg);
-        ctx.fillStyle = `rgb(${vbg[0]},${vbg[1]},${vbg[2]})`;
-        ctx.fillRect(0, 0, w, h);
+      const isPixel = cfg.renderMode === 'pixel';
+      const isHd = isPixel && cfg.pixelMode === 'hd';
+      const qMul = cfg.adaptiveQuality && !isHd ? autoQuality : 1.0;
+      const base = isPixel ? Math.min(6.0, Math.max(2.6, w / 210)) : Math.min(7.4, Math.max(3.6, w / 184));
+      const cellW = Math.max(isPixel ? 2.2 : 3.4, (base / Math.max(0.55, cfg.density)) * qMul);
+      const cellH = isPixel ? cellW * 2.0 : cellW * 1.66;
+      const cols = Math.max(24, Math.floor(w / cellW));
+      const rows = Math.max(12, Math.floor(h / cellH));
 
-        const telem = wasm.telemetryView();
-        const pixW = telem[10] | 0;
-        const pixH = telem[11] | 0;
+      const t0 = performance.now();
+      controller.stepAndShade(cols, rows, w, h, cellW, cellH, zoomSmoothRef.current, dt);
+      const t1 = performance.now();
 
-        if (isPixel && pixW > 0 && pixH > 0) {
-          if (!offCanvas) {
-            offCanvas = document.createElement('canvas');
-            offCtx = offCanvas.getContext('2d');
+      const vbg = resolveBackdropRGB(cfg.colorMode, cfg.backdrop, cfg.customBg);
+      const halo = BACKDROPS[cfg.backdrop]?.halo;
+      const wantGl = cfg.blitBackend !== 'atlas-2d' && blitter !== null && !blitter.isLost();
+
+      let repCols = cols;
+      let repRows = rows;
+      let usedBackend: 'webgl2' | 'atlas-2d' = 'atlas-2d';
+
+      if (isPixel) {
+        const frame = controller.readPixelFrame();
+        repCols = frame.pw;
+        repRows = frame.ph;
+        const dw = frame.pw * frame.stepX;
+        const dh = frame.ph * frame.stepY;
+        const smooth = isHd ? cfg.pixelSmoothing : false;
+        const showGrid = cfg.pixelGrid && !isHd && frame.stepX >= 3.0;
+
+        if (wantGl && blitter) {
+          if (glCanvas.width !== cw || glCanvas.height !== ch) {
+            glCanvas.width = cw;
+            glCanvas.height = ch;
           }
-          if (offCanvas.width !== pixW || offCanvas.height !== pixH) {
-            offCanvas.width = pixW;
-            offCanvas.height = pixH;
-            offImg = offCtx!.createImageData(pixW, pixH);
+          blitter.drawPixel(cw, ch, w, h, frame.ox, frame.oy, dw, dh, frame.pw, frame.ph, frame.rgba, smooth, showGrid, vbg);
+          usedBackend = 'webgl2';
+        } else if (ctx && offCtx) {
+          if (c2dCanvas.width !== cw || c2dCanvas.height !== ch) {
+            c2dCanvas.width = cw;
+            c2dCanvas.height = ch;
           }
-          const rgba = wasm.rgbaView();
-          offImg!.data.set(rgba);
-          offCtx!.putImageData(offImg!, 0, 0);
-
-          ctx.imageSmoothingEnabled = cfg.pixelMode === 'hd' ? cfg.pixelAA : cfg.pixelAA;
-          ctx.drawImage(offCanvas, ox, oy, cols * cellW, rows * cellH);
-
-          if (cfg.pixelGrid) {
-            ctx.save();
-            ctx.strokeStyle = 'rgba(0,0,0,0.22)';
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          ctx.fillStyle = `rgb(${vbg[0]},${vbg[1]},${vbg[2]})`;
+          ctx.fillRect(0, 0, w, h);
+          const img = ensureOff(frame.pw, frame.ph);
+          if (img) {
+            img.data.set(frame.rgba);
+            offCtx.putImageData(img, 0, 0);
+            ctx.imageSmoothingEnabled = smooth;
+            if (smooth) ctx.imageSmoothingQuality = 'high';
+            ctx.drawImage(offCanvas, frame.ox, frame.oy, dw, dh);
+          }
+          if (showGrid) {
+            ctx.strokeStyle = 'rgba(0,0,0,0.20)';
             ctx.lineWidth = 0.6;
             ctx.beginPath();
-            const tw = cols * cellW;
-            const th = rows * cellH;
-            for (let c = 0; c <= cols; c++) {
-              const x = ox + c * cellW;
-              ctx.moveTo(x, oy);
-              ctx.lineTo(x, oy + th);
+            for (let c = 1; c < frame.pw; c++) {
+              const gx = frame.ox + c * frame.stepX;
+              ctx.moveTo(gx, frame.oy);
+              ctx.lineTo(gx, frame.oy + dh);
             }
-            for (let r = 0; r <= rows; r++) {
-              const y = oy + r * cellH;
-              ctx.moveTo(ox, y);
-              ctx.lineTo(ox + tw, y);
+            for (let r = 1; r < frame.ph; r++) {
+              const gy = frame.oy + r * frame.stepY;
+              ctx.moveTo(frame.ox, gy);
+              ctx.lineTo(frame.ox + dw, gy);
             }
             ctx.stroke();
-            ctx.restore();
           }
+          usedBackend = 'atlas-2d';
+        }
+      } else {
+        const frame = controller.readAsciiFrame();
+        repCols = frame.cols;
+        repRows = frame.rows;
+        const dw = frame.cols * cellW;
+        const dh = frame.rows * cellH;
+        const showBg = cfg.renderMode === 'fullcolor-ascii' || cfg.cellFill !== 'void';
+        const extraRamp =
+          cfg.renderMode === 'custom'
+            ? compileCustomRamp(cfg.customGlyphs, cfg.customAutoSort, cfg.customInvert)
+            : undefined;
+        const atlas = getGlyphAtlas(cellW * dpr, cellH * dpr, extraRamp, fontGen);
+        const [cx, cy] = controller.readCenter();
+
+        let drewGl = false;
+        if (wantGl && blitter && atlas) {
+          if (glCanvas.width !== cw || glCanvas.height !== ch) {
+            glCanvas.width = cw;
+            glCanvas.height = ch;
+          }
+          drewGl = blitter.drawAscii(
+            cw,
+            ch,
+            w,
+            h,
+            frame.ox,
+            frame.oy,
+            dw,
+            dh,
+            frame.cols,
+            frame.rows,
+            frame.chars,
+            frame.fg,
+            frame.bgRgba,
+            showBg,
+            atlas,
+            vbg,
+            halo,
+            cx,
+            cy,
+          );
+          if (drewGl) usedBackend = 'webgl2';
+        }
+
+        if (!drewGl && ctx && offCtx && atlas) {
+          if (c2dCanvas.width !== cw || c2dCanvas.height !== ch) {
+            c2dCanvas.width = cw;
+            c2dCanvas.height = ch;
+          }
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          ctx.fillStyle = `rgb(${vbg[0]},${vbg[1]},${vbg[2]})`;
+          ctx.fillRect(0, 0, w, h);
+          if (halo) {
+            const rad = Math.max(w, h) * 0.56;
+            const grad = ctx.createRadialGradient(cx, cy, rad * 0.04, cx, cy, rad);
+            grad.addColorStop(0, `rgba(${halo[0]},${halo[1]},${halo[2]},0.9)`);
+            grad.addColorStop(0.55, `rgba(${halo[0]},${halo[1]},${halo[2]},0.22)`);
+            grad.addColorStop(1, `rgba(${vbg[0]},${vbg[1]},${vbg[2]},0)`);
+            ctx.fillStyle = grad;
+            ctx.fillRect(0, 0, w, h);
+          }
+          const comp = controller.compositeAsciiAtlas(atlas);
+          const img = ensureOff(comp.w, comp.h);
+          if (img) {
+            img.data.set(comp.rgba);
+            offCtx.putImageData(img, 0, 0);
+            ctx.imageSmoothingEnabled = false;
+            ctx.drawImage(offCanvas, frame.ox, frame.oy, dw, dh);
+          }
+          usedBackend = 'atlas-2d';
+        }
+      }
+
+      setVisibleBackend(usedBackend);
+      const t2 = performance.now();
+
+      const wasmMs = t1 - t0;
+      const blitMs = t2 - t1;
+      const totalMs = t2 - t0;
+      ringTotal[ringIdx] = totalMs;
+      ringWasm[ringIdx] = wasmMs;
+      ringBlit[ringIdx] = blitMs;
+      ringIdx = (ringIdx + 1) % RING_LEN;
+      if (ringCount < RING_LEN) ringCount += 1;
+
+      rafFrames += 1;
+      rafAccumSec += rawDt;
+      adaptTimer += dt;
+
+      // Optional adaptive quality targeting 180 FPS (5.56 ms) — ONLY when explicitly enabled
+      if (cfg.adaptiveQuality && adaptTimer >= 0.45 && ringCount >= 16) {
+        adaptTimer = 0;
+        let s = 0;
+        for (let i = 0; i < ringCount; i++) s += ringTotal[i];
+        const avg = s / ringCount;
+        if (isHd) {
+          if (avg > 5.2 && hdScale > 0.48) hdScale = Math.max(0.45, +(hdScale * 0.9).toFixed(2));
+          else if (avg < 3.6 && hdScale < 1.0) hdScale = Math.min(1.0, +(hdScale * 1.06).toFixed(2));
+          controller.setHdScale(hdScale);
         } else {
-          // ASCII / Symbolic batched render pass (with horizontal RLE background rects)
-          const n = cols * rows;
-          const chars = wasm.charsView(n);
-          const fg = wasm.fgView(n);
-          const bg = wasm.bgView(n);
-          const hasBg = wasm.hasBgView(n);
-          const showBg = cfg.renderMode === 'fullcolor-ascii' || cfg.cellFill !== 'void';
-
-          if (showBg) {
-            let lastKey = -1;
-            for (let r = 0; r < rows; r++) {
-              const y = oy + r * cellH - 0.3;
-              const rowOff = r * cols;
-              let c = 0;
-              while (c < cols) {
-                const i = rowOff + c;
-                if (!hasBg[i]) {
-                  c++;
-                  continue;
-                }
-                const o = i * 3;
-                const br = bg[o];
-                const bgc = bg[o + 1];
-                const bb = bg[o + 2];
-                const key = (br << 16) | (bgc << 8) | bb;
-                let end = c + 1;
-                while (end < cols) {
-                  const j = rowOff + end;
-                  if (!hasBg[j]) break;
-                  const jo = j * 3;
-                  if (bg[jo] !== br || bg[jo + 1] !== bgc || bg[jo + 2] !== bb) break;
-                  end++;
-                }
-                if (key !== lastKey) {
-                  ctx.fillStyle = `rgb(${br},${bgc},${bb})`;
-                  lastKey = key;
-                }
-                ctx.fillRect(ox + c * cellW - 0.3, y, (end - c) * cellW + 0.6, cellH + 0.6);
-                c = end;
-              }
-            }
-          }
-
-          const fontSize = Math.max(6.5, cellH * 0.96);
-          ctx.font = `500 ${fontSize.toFixed(1)}px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`;
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-          let lastKey = -1;
-          for (let r = 0; r < rows; r++) {
-            const cy = oy + (r + 0.54) * cellH;
-            const rowOff = r * cols;
-            for (let c = 0; c < cols; c++) {
-              const i = rowOff + c;
-              const cp = chars[i];
-              if (cp === 32) continue;
-              const o = i * 3;
-              const fr = fg[o];
-              const fgc = fg[o + 1];
-              const fb = fg[o + 2];
-              const key = (fr << 16) | (fgc << 8) | fb;
-              if (key !== lastKey) {
-                ctx.fillStyle = `rgb(${fr},${fgc},${fb})`;
-                lastKey = key;
-              }
-              ctx.fillText(codePointToChar(cp), ox + (c + 0.5) * cellW, cy);
-            }
-          }
+          if (avg > 5.2 && autoQuality < 1.65) autoQuality = Math.min(1.65, +(autoQuality * 1.08).toFixed(2));
+          else if (avg < 3.4 && autoQuality > 1.0) autoQuality = Math.max(1.0, +(autoQuality * 0.94).toFixed(2));
         }
+      }
 
-        const frameMs = performance.now() - tStart;
-        fps += ((dt > 0 ? 1 / dt : 60) - fps) * 0.1;
-        accMs += frameMs;
-        accFrames++;
-
-        if (accFrames >= 40) {
-          const avg = accMs / accFrames;
-          if (avg > 26 && autoQuality < 1.75) autoQuality *= 1.1;
-          else if (avg < 10 && autoQuality > 1.0) autoQuality = Math.max(1.0, autoQuality / 1.08);
-          accMs = 0;
-          accFrames = 0;
+      // Push throttled telemetry (~5 Hz) so React never pollutes the 180 FPS render loop
+      if (now - lastStatAt >= 200 && ringCount > 0) {
+        lastStatAt = now;
+        if (rafAccumSec > 0) {
+          displayFps = Math.round(rafFrames / rafAccumSec);
+          rafFrames = 0;
+          rafAccumSec = 0;
         }
-
-        if (now - lastStatAt > 140) {
-          lastStatAt = now;
-          const actIdx = telem[7] | 0;
-          const snapshot: EyeTelemetry = {
-            fps,
-            frameMs,
-            cols,
-            rows,
-            pixW,
-            pixH,
-            yaw: telem[0],
-            pitch: telem[1],
-            pupil: telem[2],
-            lid: telem[3],
-            time: telem[4],
-            blinkCount: telem[5] | 0,
-            saccadeCount: telem[6] | 0,
-            activity: ACTIVITY_LABELS[actIdx] ?? 'наблюдает',
-            rageSlit: telem[8],
-            heartWeight: telem[9],
-          };
-          controller.updateTelemetry(snapshot);
-          telemetryCbRef.current?.(snapshot);
+        let sumT = 0;
+        let sumW = 0;
+        let sumB = 0;
+        let over = 0;
+        for (let i = 0; i < ringCount; i++) {
+          const v = ringTotal[i];
+          sumT += v;
+          sumW += ringWasm[i];
+          sumB += ringBlit[i];
+          if (v > BUDGET_180_MS) over += 1;
+          sortBuf[i] = v;
         }
-      };
+        const slice = sortBuf.subarray(0, ringCount);
+        slice.sort();
+        const p95 = slice[Math.min(ringCount - 1, Math.floor(ringCount * 0.95))];
+        const tel = controller.refreshTelemetry(displayFps, sumT / ringCount, repCols, repRows, {
+          wasmMs: sumW / ringCount,
+          blitMs: sumB / ringCount,
+          p95Ms: p95,
+          over180Pct: Math.round((over / ringCount) * 100),
+          backend: usedBackend,
+        });
+        onTelemetryRef.current?.(tel);
+      }
+    };
 
-      raf = requestAnimationFrame(loop);
-    });
-
+    raf = requestAnimationFrame(loop);
     return () => {
-      cancelled = true;
+      alive = false;
       cancelAnimationFrame(raf);
       ro.disconnect();
-      controller.attachHooks(null);
-      handleRef.current?.destroy();
-      handleRef.current = null;
+      blitter?.dispose();
     };
   }, [controller]);
 
-  // Global gentle cursor tracking when interactive
+  // Pointer tracking + non-passive wheel zoom (fix from `180-frames-best-eye`)
   useEffect(() => {
-    if (!interactive) return;
+    const host = hostRef.current;
     const onMove = (e: PointerEvent) => {
-      const rect = hostRef.current?.getBoundingClientRect();
-      if (!rect || rect.width < 10) return;
-      const nx = ((e.clientX - (rect.left + rect.width * 0.5)) / (rect.width * 0.55));
-      const ny = ((e.clientY - (rect.top + rect.height * 0.5)) / (rect.height * 0.55));
-      controller.noticeCursor(nx * 0.62, ny * 0.38);
+      const rect = host?.getBoundingClientRect();
+      if (!rect || rect.width < 10 || rect.height < 10) return;
+      const nx = (e.clientX - (rect.left + rect.width * 0.5)) / (rect.width * 0.5);
+      const ny = (e.clientY - (rect.top + rect.height * 0.5)) / (rect.height * 0.5);
+      controller.noticePointer(Math.max(-1.05, Math.min(1.05, nx)), Math.max(-1.05, Math.min(1.05, ny)));
+    };
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const cur = controller.getConfig().zoom;
+      controller.setConfig({ zoom: cur - e.deltaY * 0.0009 });
     };
     window.addEventListener('pointermove', onMove, { passive: true });
-    return () => window.removeEventListener('pointermove', onMove);
-  }, [controller, interactive]);
+    host?.addEventListener('wheel', onWheel, { passive: false });
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      host?.removeEventListener('wheel', onWheel);
+    };
+  }, [controller]);
+
+  const eff = controller.getEffectiveConfig();
+  const vbg = resolveBackdropRGB(eff.colorMode, eff.backdrop, eff.customBg);
 
   return (
     <div
       ref={hostRef}
-      className={`relative select-none overflow-hidden bg-[#060709] ${className}`}
-      onDoubleClick={() => interactive && controller.poke()}
-      onWheel={(e) => {
-        if (!interactive) return;
-        const cur = controller.getConfig().zoom;
-        const next = Math.max(0.55, Math.min(2.1, cur - e.deltaY * 0.00085));
-        controller.setConfig({ zoom: next });
+      style={{ backgroundColor: `rgb(${vbg[0]},${vbg[1]},${vbg[2]})` }}
+      className={`relative select-none overflow-hidden cursor-crosshair ${className}`}
+      onClick={(e) => {
+        // Ignore the second click of a double-click zoom reset so it doesn't poke (180-frames fix)
+        if (e.detail >= 2) return;
+        const rect = hostRef.current!.getBoundingClientRect();
+        const nx = (e.clientX - (rect.left + rect.width * 0.5)) / (rect.width * 0.5);
+        const ny = (e.clientY - (rect.top + rect.height * 0.5)) / (rect.height * 0.5);
+        if (Math.hypot(nx * 1.4, ny) < 0.22) {
+          controller.poke();
+        } else {
+          controller.setTarget(nx, ny, { duration: 2.2 });
+          controller.dilate(0.16);
+        }
       }}
+      onDoubleClick={() => controller.setConfig({ zoom: 1.0 })}
     >
-      <canvas ref={canvasRef} className="block h-full w-full cursor-pointer" />
-      {!ready && (
-        <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-[#060709] font-mono-raw text-[11px] tracking-[0.2em] text-white/40">
-          LOADING RUST/WASM CORE…
-        </div>
-      )}
+      <canvas ref={glCanvasRef} className="block h-full w-full" />
+      <canvas ref={c2dCanvasRef} className="block h-full w-full" style={{ display: 'none' }} />
+      <div className="pointer-events-none absolute inset-0 shadow-[inset_0_0_120px_rgba(0,0,0,0.48)]" />
     </div>
   );
 });

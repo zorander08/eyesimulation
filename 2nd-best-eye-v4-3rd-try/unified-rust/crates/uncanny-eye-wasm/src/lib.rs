@@ -39,6 +39,7 @@ pub struct WasmHandle {
     engine: EyeEngine,
     telemetry: [f32; TELEMETRY_LEN],
     ansi_buf: String,
+    diff_ansi_buf: String,
     text_buf: String,
     cmd_buf: String,
     cmd_action: String,
@@ -55,6 +56,7 @@ pub extern "C" fn engine_new(seed: u32) -> *mut WasmHandle {
         engine: EyeEngine::new(cfg),
         telemetry: [0.0; TELEMETRY_LEN],
         ansi_buf: String::new(),
+        diff_ansi_buf: String::new(),
         text_buf: String::new(),
         cmd_buf: String::new(),
         cmd_action: String::new(),
@@ -513,122 +515,149 @@ pub extern "C" fn engine_export_text(ptr: *mut WasmHandle) -> usize {
     h.text_buf.len()
 }
 
-// Buffer & layout getters
+// Buffer & layout getters (all null-safe)
 #[no_mangle]
 pub extern "C" fn engine_pix_w(ptr: *const WasmHandle) -> usize {
+    if ptr.is_null() { return 0; }
     unsafe { (*ptr).engine.renderer.pix_w }
 }
 #[no_mangle]
 pub extern "C" fn engine_pix_h(ptr: *const WasmHandle) -> usize {
+    if ptr.is_null() { return 0; }
     unsafe { (*ptr).engine.renderer.pix_h }
 }
 #[no_mangle]
 pub extern "C" fn engine_pix_rgba_ptr(ptr: *const WasmHandle) -> *const u8 {
+    if ptr.is_null() { return core::ptr::null(); }
     unsafe { (*ptr).engine.renderer.pix_rgba.as_ptr() }
 }
 #[no_mangle]
 pub extern "C" fn engine_pix_ox(ptr: *const WasmHandle) -> f32 {
+    if ptr.is_null() { return 0.0; }
     unsafe { (*ptr).engine.renderer.pix_ox }
 }
 #[no_mangle]
 pub extern "C" fn engine_pix_oy(ptr: *const WasmHandle) -> f32 {
+    if ptr.is_null() { return 0.0; }
     unsafe { (*ptr).engine.renderer.pix_oy }
 }
 #[no_mangle]
 pub extern "C" fn engine_pix_step_x(ptr: *const WasmHandle) -> f32 {
+    if ptr.is_null() { return 0.0; }
     unsafe { (*ptr).engine.renderer.pix_step_x }
 }
 #[no_mangle]
 pub extern "C" fn engine_pix_step_y(ptr: *const WasmHandle) -> f32 {
+    if ptr.is_null() { return 0.0; }
     unsafe { (*ptr).engine.renderer.pix_step_y }
 }
 
 #[no_mangle]
 pub extern "C" fn engine_cols(ptr: *const WasmHandle) -> usize {
+    if ptr.is_null() { return 0; }
     unsafe { (*ptr).engine.renderer.cols }
 }
 #[no_mangle]
 pub extern "C" fn engine_rows(ptr: *const WasmHandle) -> usize {
+    if ptr.is_null() { return 0; }
     unsafe { (*ptr).engine.renderer.rows }
 }
 #[no_mangle]
 pub extern "C" fn engine_ox(ptr: *const WasmHandle) -> f32 {
+    if ptr.is_null() { return 0.0; }
     unsafe { (*ptr).engine.renderer.ox }
 }
 #[no_mangle]
 pub extern "C" fn engine_oy(ptr: *const WasmHandle) -> f32 {
+    if ptr.is_null() { return 0.0; }
     unsafe { (*ptr).engine.renderer.oy }
 }
 #[no_mangle]
 pub extern "C" fn engine_chars_ptr(ptr: *const WasmHandle) -> *const u32 {
+    if ptr.is_null() { return core::ptr::null(); }
     unsafe { (*ptr).engine.renderer.chars.as_ptr() }
 }
 #[no_mangle]
 pub extern "C" fn engine_fg_ptr(ptr: *const WasmHandle) -> *const u8 {
+    if ptr.is_null() { return core::ptr::null(); }
     unsafe { (*ptr).engine.renderer.fg.as_ptr() }
 }
 #[no_mangle]
 pub extern "C" fn engine_bg_rgba_ptr(ptr: *const WasmHandle) -> *const u8 {
+    if ptr.is_null() { return core::ptr::null(); }
     unsafe { (*ptr).engine.renderer.bg_rgba.as_ptr() }
 }
 #[no_mangle]
 pub extern "C" fn engine_has_bg_ptr(ptr: *const WasmHandle) -> *const u8 {
+    if ptr.is_null() { return core::ptr::null(); }
     unsafe { (*ptr).engine.renderer.has_bg.as_ptr() }
 }
 
 #[no_mangle]
 pub extern "C" fn engine_preview_w(ptr: *const WasmHandle) -> usize {
+    if ptr.is_null() { return 0; }
     unsafe { (*ptr).engine.preview_renderer.pix_w }
 }
 #[no_mangle]
 pub extern "C" fn engine_preview_h(ptr: *const WasmHandle) -> usize {
+    if ptr.is_null() { return 0; }
     unsafe { (*ptr).engine.preview_renderer.pix_h }
 }
 #[no_mangle]
 pub extern "C" fn engine_preview_rgba_ptr(ptr: *const WasmHandle) -> *const u8 {
+    if ptr.is_null() { return core::ptr::null(); }
     unsafe { (*ptr).engine.preview_renderer.pix_rgba.as_ptr() }
 }
 
 #[no_mangle]
 pub extern "C" fn engine_telemetry_ptr(ptr: *const WasmHandle) -> *const f32 {
+    if ptr.is_null() { return core::ptr::null(); }
     unsafe { (*ptr).telemetry.as_ptr() }
 }
 #[no_mangle]
 pub extern "C" fn engine_activity_ptr(ptr: *const WasmHandle) -> *const u8 {
+    if ptr.is_null() { return core::ptr::null(); }
     unsafe { (*ptr).engine.animation.behavior.activity.as_ptr() }
 }
 #[no_mangle]
 pub extern "C" fn engine_activity_len(ptr: *const WasmHandle) -> usize {
+    if ptr.is_null() { return 0; }
     let h = unsafe { &*ptr };
     h.engine.animation.behavior.activity.len()
 }
 #[no_mangle]
 pub extern "C" fn engine_ansi_ptr(ptr: *const WasmHandle) -> *const u8 {
+    if ptr.is_null() { return core::ptr::null(); }
     let h = unsafe { &*ptr };
     h.ansi_buf.as_ptr()
 }
 #[no_mangle]
 pub extern "C" fn engine_text_ptr(ptr: *const WasmHandle) -> *const u8 {
+    if ptr.is_null() { return core::ptr::null(); }
     let h = unsafe { &*ptr };
     h.text_buf.as_ptr()
 }
 #[no_mangle]
 pub extern "C" fn engine_cmd_msg_ptr(ptr: *const WasmHandle) -> *const u8 {
+    if ptr.is_null() { return core::ptr::null(); }
     let h = unsafe { &*ptr };
     h.cmd_buf.as_ptr()
 }
 #[no_mangle]
 pub extern "C" fn engine_cmd_msg_len(ptr: *const WasmHandle) -> usize {
+    if ptr.is_null() { return 0; }
     let h = unsafe { &*ptr };
     h.cmd_buf.len()
 }
 #[no_mangle]
 pub extern "C" fn engine_cmd_action_ptr(ptr: *const WasmHandle) -> *const u8 {
+    if ptr.is_null() { return core::ptr::null(); }
     let h = unsafe { &*ptr };
     h.cmd_action.as_ptr()
 }
 #[no_mangle]
 pub extern "C" fn engine_cmd_action_len(ptr: *const WasmHandle) -> usize {
+    if ptr.is_null() { return 0; }
     let h = unsafe { &*ptr };
     h.cmd_action.len()
 }
@@ -673,16 +702,19 @@ pub extern "C" fn engine_composite_ascii(ptr: *mut WasmHandle, show_bg: u8) -> u
 
 #[no_mangle]
 pub extern "C" fn engine_ascii_rgba_ptr(ptr: *const WasmHandle) -> *const u8 {
+    if ptr.is_null() { return core::ptr::null(); }
     unsafe { (*ptr).engine.renderer.ascii_rgba.as_ptr() }
 }
 
 #[no_mangle]
 pub extern "C" fn engine_ascii_rgba_w(ptr: *const WasmHandle) -> usize {
+    if ptr.is_null() { return 0; }
     unsafe { (*ptr).engine.renderer.ascii_rgba_w }
 }
 
 #[no_mangle]
 pub extern "C" fn engine_ascii_rgba_h(ptr: *const WasmHandle) -> usize {
+    if ptr.is_null() { return 0; }
     unsafe { (*ptr).engine.renderer.ascii_rgba_h }
 }
 
@@ -721,4 +753,35 @@ pub extern "C" fn engine_clear_preview_emotion(ptr: *mut WasmHandle) {
     }
     let h = unsafe { &mut *ptr };
     h.engine.animation.emotions.clear_preview();
+}
+
+#[no_mangle]
+pub extern "C" fn engine_export_diff_ansi(ptr: *mut WasmHandle, color_mode: u8) -> usize {
+    if ptr.is_null() {
+        return 0;
+    }
+    let h = unsafe { &mut *ptr };
+    h.diff_ansi_buf = h
+        .engine
+        .renderer
+        .to_diff_ansi(ColorModeId::from_u8(color_mode));
+    h.diff_ansi_buf.len()
+}
+
+#[no_mangle]
+pub extern "C" fn engine_diff_ansi_ptr(ptr: *const WasmHandle) -> *const u8 {
+    if ptr.is_null() {
+        return core::ptr::null();
+    }
+    unsafe { (*ptr).diff_ansi_buf.as_ptr() }
+}
+
+#[no_mangle]
+pub extern "C" fn engine_version_ptr() -> *const u8 {
+    uncanny_eye_core::ENGINE_VERSION.as_ptr()
+}
+
+#[no_mangle]
+pub extern "C" fn engine_version_len() -> usize {
+    uncanny_eye_core::ENGINE_VERSION.len()
 }

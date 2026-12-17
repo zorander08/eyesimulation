@@ -63,7 +63,9 @@ export function SliderRow({
           onClick={() => defaultValue !== undefined && isModified && onChange(defaultValue)}
           title={isModified ? 'Нажмите, чтобы сбросить' : undefined}
           className={`font-mono-raw text-[11px] tabular-nums transition-colors ${
-            isModified ? 'cursor-pointer text-[#e6c992] hover:text-white' : 'cursor-default text-white/45'
+            isModified
+              ? 'cursor-pointer text-[#e6c992] hover:text-white'
+              : 'cursor-default text-white/45'
           }`}
         >
           {display}
@@ -119,12 +121,6 @@ export function ToggleRow({ label, hint, checked, onChange }: ToggleRowProps) {
   );
 }
 
-interface SegmentedOption<T extends string> {
-  value: T;
-  label: string;
-  hint?: string;
-}
-
 export function Segmented<T extends string>({
   value,
   options,
@@ -132,7 +128,7 @@ export function Segmented<T extends string>({
   className = '',
 }: {
   value: T;
-  options: SegmentedOption<T>[];
+  options: { value: T; label: string; hint?: string }[];
   onChange: (v: T) => void;
   className?: string;
 }) {
@@ -188,7 +184,7 @@ export function Accordion({
           <div className="flex items-center gap-2">
             <span className="text-[12.5px] font-medium text-[#ece8e1]">{title}</span>
             {badge && (
-              <span className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono-raw text-[9.5px] text-white/50">
+              <span className="rounded bg-[#d8b87c]/14 px-1.5 py-0.5 font-mono-raw text-[9.5px] text-[#e6c992]">
                 {badge}
               </span>
             )}

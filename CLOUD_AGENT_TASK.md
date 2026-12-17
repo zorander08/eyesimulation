@@ -16,13 +16,15 @@
 | `3d-best-eye-v4-2nd-try/` | Unified Rust/WASM на `wasm-bindgen`, CLI на `crossterm`, живые замеры в Chromium. |
 | `4th-best-eye-v4-2nd-try/` | Unified Rust/WASM, 22 радужки, 14 оттенков кожи, 9 режимов рендеринга. |
 | `5th-best-eye-v4-2nd-try/` | Rust/WASM на `wasm-bindgen`, 22 радужки, 13 оттенков кожи, метрики визуального сходства, 9 тестов ядра. |
-| `1st-best-eye-v4-3rd-try/` | React/Vite UI + `unified-rust` (core/wasm/cli). Аудит-скриншоты в `_audit_tmp` не включены. |
-| `2nd-best-eye-v4-3rd-try/` | Next.js 16 + PostgreSQL/Drizzle dashboard (аудит, бенчмарки, пресеты, скины, экспорт blueprint) + `unified-rust` v4.1 с целью 180 Hz; см. `unified-rust/README.md`. |
-| `3rd-best-eye-v4-3rd-try/` | React/Vite UI вокруг движка `src/engines/v180` (180-кадровая анимация), аудит-панели, визуальные референсы, unified adapter. Без Rust. |
+| `1st-best-eye-v4-3rd-try/` | Новая версия React/Vite UI + `unified-rust` (core/wasm/cli) с README: AuditModal, CliDrawer, glyphAtlas, wasmBridge, WebGL-блиттер. `_audit_tmp` не включены. |
+| `2nd-best-eye-v4-3rd-try/` | Финальный продукт **UNCANNY EYE v4.2**: Rust/WASM + Vite/TS UI, один HTML, 26 радужек, 15 тонов кожи, 6 организмов, 16 пресетов, кроссплатформенная WASM-сборка с SHA-256, `public/wasm`, бенчмарки, Rust/Node-тесты; `deliverables/` с готовыми патчами. |
+| `3rd-best-eye-v4-3rd-try/` | Полный проект: Rust-воркспейс `rust/` + Vite/React UI, vitest-тесты (controller, golden, UI, WASM ABI), `benchmarks/wasm.json`, `artifacts/` со скриншотами и e2e-скриптами. |
+| `unified-rust/` (корень) | Единая Rust-сборка из восьми реализаций: zero-dep core, C-ABI WASM, 15 эмоций, 8 форм зрачка, 27 радужек, 15 тонов кожи, 6 организмов, 20 тестов; см. `unified-rust/README.md`. |
 | корень (`src/`, `index.html`, `package.json`, …) | Ранняя версия **Interactive Terminal Eye** (React-глаз + standalone ASCII/ANSI `src/assets/eye.py`) — источник идей, если чего-то не хватает в попытках. |
 
-В части папок v4 есть `legacy/` с исходными TS-проектами и, где есть,
-`docs/` с референсами. Сборки `target/` в репозиторий не включены.
+Сборки `target/`, `node_modules` и `_audit_tmp` не включены. `AUDIT.md` в
+корне — аудит 11 кодовых баз с рейтингом и матрицей выбора компонентов;
+корневой `unified-rust/` — единая сборка из восьми реализаций.
 
 Исходный репозиторий:
 - https://github.com/zorander08/eyesimulation

@@ -13,13 +13,14 @@
 | `3d-best-eye-v4-2nd-try/` | Unified Rust/WASM на `wasm-bindgen`, CLI на `crossterm` с `--stdin-json`, живые замеры в headless Chromium. `dist/index.html` ~1075 KB. |
 | `4th-best-eye-v4-2nd-try/` | Unified Rust/WASM, 22 радужки, 14 оттенков кожи, 9 режимов рендеринга, 12 эмоций, API v4.0. `dist/index.html` ~790 KB. |
 | `5th-best-eye-v4-2nd-try/` | Rust/WASM на `wasm-bindgen`, 22 радужки, 13 оттенков кожи, метрики визуального сходства (99.77% / 99.39%), 9 тестов ядра. `dist/index.html` ~1121 KB. |
-| `1st-best-eye-v4-3rd-try/` | React/Vite UI + `unified-rust` (Cargo-воркспейс core/wasm/cli). Аудит-скриншоты в `_audit_tmp` в репозиторий не залиты. |
-| `2nd-best-eye-v4-3rd-try/` | Next.js 16 + PostgreSQL/Drizzle dashboard (аудит, бенчмарки, пресеты, скины, экспорт blueprint) + `unified-rust` v4.1 с целью 180 Hz. README и замеры улучшений — в `unified-rust/README.md`. |
-| `3rd-best-eye-v4-3rd-try/` | React/Vite UI вокруг движка `src/engines/v180` (180-кадровая анимация), аудит-панели, визуальные референсы, unified adapter. Без Rust. |
+| `1st-best-eye-v4-3rd-try/` | Новая версия React/Vite UI + `unified-rust` (core/wasm/cli) с README и 25 исходными файлами: AuditModal, CliDrawer, glyphAtlas, storage, wasmBridge, WebGL-блиттер. Аудит-скриншоты `_audit_tmp` не залиты. |
+| `2nd-best-eye-v4-3rd-try/` | Финальный продукт **UNCANNY EYE v4.2**: Rust/WASM ядро + Vite/TypeScript UI, сборка в один HTML, 26 радужек, 15 тонов кожи, 6 организмов, 16 пресетов. Кроссплатформенная сборка WASM с SHA-256 проверкой, `public/wasm` ассет, бенчмарки в `benchmarks/results.json`, Rust- и Node-тесты. В `deliverables/` — готовые git-патчи. |
+| `3rd-best-eye-v4-3rd-try/` | Полный проект: Rust-воркспейс `rust/` + Vite/React UI, vitest-тесты (controller, golden, UI, WASM ABI), `benchmarks/wasm.json`, `artifacts/` со скриншотами и e2e-скриптами. |
+| `unified-rust/` (корень) | Единая Rust-сборка из восьми реализаций (zero-dep core, C-ABI WASM): 15 эмоций, 8 форм зрачка, 27 радужек, 15 тонов кожи, 6 организмов, 20 тестов. Подробности и бенчмарки — в `unified-rust/README.md`. |
 
-В папках v4 также лежат `legacy/` (исходные TS-проекты) и `docs/` со
-скриншотами/референсами, где они есть. Сборки `target/` в репозиторий не
-попали.
+Сборки `target/`, `node_modules` и временные `_audit_tmp` в репозиторий не
+попали. `AUDIT.md` в корне — аудит 11 кодовых баз с рейтингом и матрицей
+выбора компонентов.
 
 ## Задание для облачного агента
 
@@ -37,19 +38,21 @@
 ## Быстрый запуск любой попытки
 
 ```powershell
-cd 5th-best-eye-v4-2nd-try
-npm install
+cd 2nd-best-eye-v4-3rd-try
+npm ci
 npm run dev          # разработка
 npm run build        # единый файл dist/index.html
 ```
 
-Rust-часть (если нужно пересобрать WASM):
+Rust-часть:
 
 ```powershell
-rustup target add wasm32-unknown-unknown
-./scripts/build-wasm.sh
+cd 2nd-best-eye-v4-3rd-try/unified-rust
 cargo test --workspace
 ```
+
+Кроссплатформенная пересборка WASM — `node scripts/build-wasm.mjs`, проверка
+хэша — `node scripts/verify-wasm.mjs` (Windows/macOS/Linux).
 
 ## Источники
 

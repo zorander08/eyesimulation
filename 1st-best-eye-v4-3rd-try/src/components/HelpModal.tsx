@@ -4,12 +4,13 @@ export function HelpModal({ onClose }: { onClose: () => void }) {
   const keys: [string, string][] = [
     ['1 / 2 / 3', 'Переключить профиль: Entity / Masculine / Feminine'],
     ['Space', 'Моргнуть'],
-    ['P', 'Переключить ASCII ⇄ Pixel RGB'],
-    ['/', 'Открыть или скрыть встроенную CLI-консоль'],
-    ['H', 'Чистый экран (Zen-режим)'],
+    ['P / З', 'Переключить ASCII ⇄ Pixel RGB (RU/EN)'],
+    ['A / Ф', 'Открыть аудит репозитория и план сборки'],
+    ['/ или `', 'Открыть или скрыть встроенную CLI-консоль'],
+    ['H / Z', 'Чистый экран (Zen-режим)'],
     ['Стрелки', 'Направить взгляд'],
     ['Колесо мыши', 'Приближение / отдаление'],
-    ['2× клик по глазу', 'Лёгкое касание (реакция)'],
+    ['Клик по центру / 2×', 'Реакция на касание / сброс зума 1×'],
     ['Esc', 'Закрыть окно или выйти из Zen-режима'],
   ];
 
@@ -54,7 +55,9 @@ export function HelpModal({ onClose }: { onClose: () => void }) {
             <div>· <span className="text-[#7cb5e2]">Masculine</span> — геометрия и шейдер <span className="font-mono-raw">second-best-eye/</span> (v2)</div>
             <div>· <span className="text-[#c89be8]">Feminine</span> — геометрия и ресницы <span className="font-mono-raw">3d-best-eye/</span> (v3)</div>
             <div>· <span className="text-[#d8b87c]">Dashboard &amp; Skin</span> — стиль и система кожи <span className="font-mono-raw">best-eye/</span> (v1)</div>
-            <div>· <span className="text-white/80">Ядро</span> — Rust → WebAssembly (офлайн, один файл <span className="font-mono-raw">dist/index.html</span>)</div>
+            <div>· <span className="text-emerald-300/90">180 FPS &amp; фиксы</span> — <span className="font-mono-raw">180-frames-best-eye/</span> (атлас глифов, rAF, щель, exit_tau, e.code)</div>
+            <div>· <span className="text-white/80">Палитры и сердце</span> — <span className="font-mono-raw">1st-v4</span> + <span className="font-mono-raw">2nd-v4</span> (27 радужек, 16 кож) + <span className="font-mono-raw">4th-v4</span> (контур ♥)</div>
+            <div>· <span className="text-white/80">Ядро</span> — <span className="font-mono-raw">unified-rust/</span> (0 зависимостей, <span className="font-mono-raw">forbid(unsafe_code)</span>, WebGL2 + Rust Atlas)</div>
           </div>
         </div>
       </div>

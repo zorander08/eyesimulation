@@ -1,197 +1,216 @@
-//! Standalone Rust ANSI terminal renderer for UNCANNY EYE v4.0.
-//! Replaces the legacy Python `src/assets/eye.py` using the shared `uncanny-eye-core` crate.
+//! Standalone Rust terminal CLI for UNCANNY EYE (replaces legacy `src/assets/eye.py`).
 //!
-//! Examples:
-//!   uncanny-eye-cli --anatomy feminine --emotion strongly-in-love --style pixel --once
-//!   uncanny-eye-cli --anatomy masculine --emotion rage --style ascii --color truecolor --once
-//!   uncanny-eye-cli --anatomy entity --style extended --color biolum --cols 100 --rows 32
+//! Zero external dependencies; renders ASCII/Unicode or ANSI TrueColor half-block (`▀`)
+//! frames with `--once`, live diff-ANSI animation, or `--stdin-json` agent control.
 
-use std::fs::File;
+use std::env;
 use std::io::{self, BufRead, Write};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use uncanny_eye_core::palettes::{find_iris_idx, find_skin_idx};
-use uncanny_eye_core::types::{
-    AnatomyId, BehaviorModeId, CellFillMode, ColorModeId, EmotionId, PixelSubMode, RenderModeId,
-    RenderView,
+use uncanny_eye_core::palettes::{find_iris, find_organism, find_skin, IRISES, ORGANISMS, SKINS};
+use uncanny_eye_core::{
+    AnatomyId, CellFillMode, ColorModeId, EmotionId, EyeConfig, EyeEngine, RenderModeId, RenderView,
 };
-use uncanny_eye_core::EyeEngine;
 
 fn print_help() {
     println!(
-        "UNCANNY EYE v4.0 — Rust Terminal CLI\n\
-         \n\
-         USAGE:\n\
-           uncanny-eye-cli [OPTIONS]\n\
-         \n\
-         OPTIONS:\n\
-           --anatomy <entity|masculine|feminine>   Anatomical profile (default: entity)\n\
-           --emotion <name>                        12 emotions (neutral, shock, love, strongly-in-love,\n\
-                                                   rage, fear, focus, disgust, sadness, sleepy, hunt, dream)\n\
-           --intensity <0.0..1.0>                  Emotion intensity (default: 0.95)\n\
-           --style <mode>                          ascii, dense, punctuation, extended, alphanumeric,\n\
-                                                   etching, fullcolor-ascii, pixel (default: ascii)\n\
-           --color <mode>                          truecolor, ansi256, ansi16, mono, amber, cold-organic,\n\
-                                                   biolum, thermal, sanguine, mycelium (default: truecolor)\n\
-           --fill <void|veil|solid>                ASCII cell background fill (default: veil)\n\
-           --iris <name>                           Iris palette id (e.g. ochre, steel, cerulean-aria)\n\
-           --skin <name>                           Skin preset id (e.g. porcelain-white, near-black)\n\
-           --cols <N>                              Terminal columns (default: 100)\n\
-           --rows <N>                              Terminal rows (default: 32)\n\
-           --seed <N>                              Deterministic PRNG seed (default: 2026)\n\
-           --fps <N>                               Target framerate 1..240 (default: 24)\n\
-           --plain                                 Emit plain UTF-8 text without ANSI codes\n\
-           --once                                  Print a single open frame and exit\n\
-           --stdin-json                            Apply JSONL commands from stdin (anatomy, emotion, intensity, blink, style, color, iris, skin)\n\
-           --dump-ppm <path>                       Write rendered pixel RGBA buffer as binary P6 PPM and exit\n\
-           --bench <frames>                        Benchmark N frames and print avg/p50/p95/max/ns-px/180fps%\n\
-           -h, --help                              Show this message"
+        "UNCANNY EYE 4.0 — Rust Terminal Renderer\n\n\
+        USAGE:\n  uncanny-eye [OPTIONS]\n\n\
+        OPTIONS:\n  \
+        --anatomy <entity|masculine|feminine>   Anatomical profile (default: feminine)\n  \
+        --emotion <name>                        Emotion (default: neutral; incl. strongly-in-love)\n  \
+        --intensity <0..1>                      Emotion intensity (default: 0.9)\n  \
+        --style <mode>                          ascii|dense|punctuation|extended|alphanumeric|etching|custom|fullcolor-ascii|pixel\n  \
+        --color <mode>                          truecolor|ansi256|ansi16|mono|amber|cold-organic|biolum|thermal|sanguine|mycelium\n  \
+        --fill <void|veil|solid>                Cell background fill (default: veil)\n  \
+        --iris <id>                             Iris palette id\n  \
+        --skin <id>                             Skin palette id\n  \
+        --organism <id>                         Entity organism palette id\n  \
+        --cols <n>                              Terminal columns (default: 100)\n  \
+        --rows <n>                              Terminal rows (default: 34)\n  \
+        --fps <n>                               Target framerate 1..240 (default: 24)\n  \
+        --seed <n>                              Deterministic RNG seed (default: 1977)\n  \
+        --hd                                    Use Pixel HD sub-mode (when --style pixel)\n  \
+        --text                                  Print plain UTF-8 text instead of ANSI (with --once)\n  \
+        --once                                  Render a single frame and exit\n  \
+        --bench <n>                             Benchmark N frames (avg/p50/p95/FPS vs 180 FPS)\n  \
+        --dump-ppm <file>                       Render a single Pixel RGB frame to binary PPM (P6)\n  \
+        --stdin-cmd / --stdin-json              Read commands or NDJSON objects from stdin\n  \
+        --list                                  List available palettes, emotions, and styles\n  \
+        -h, --help                              Show this help\n"
     );
 }
 
+fn print_list() {
+    println!("Anatomies: entity, masculine, feminine");
+    print!("Emotions: ");
+    for (i, e) in EmotionId::ALL.iter().enumerate() {
+        print!("{}{}", if i > 0 { ", " } else { "" }, e.as_str());
+    }
+    println!();
+    print!("Styles: ");
+    for (i, r) in RenderModeId::ALL.iter().enumerate() {
+        print!("{}{}", if i > 0 { ", " } else { "" }, r.as_str());
+    }
+    println!();
+    print!("Colors: ");
+    for (i, c) in ColorModeId::ALL.iter().enumerate() {
+        print!("{}{}", if i > 0 { ", " } else { "" }, c.as_str());
+    }
+    println!();
+    print!("Irises: ");
+    for (i, p) in IRISES.iter().enumerate() {
+        print!("{}{}", if i > 0 { ", " } else { "" }, p.id);
+    }
+    println!();
+    print!("Skins: ");
+    for (i, p) in SKINS.iter().enumerate() {
+        print!("{}{}", if i > 0 { ", " } else { "" }, p.id);
+    }
+    println!();
+    print!("Organisms: ");
+    for (i, p) in ORGANISMS.iter().enumerate() {
+        print!("{}{}", if i > 0 { ", " } else { "" }, p.id);
+    }
+    println!();
+}
+
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut anatomy = AnatomyId::Entity;
-    let mut emotion = EmotionId::Neutral;
-    let mut intensity = 0.95f32;
-    let mut style = RenderModeId::Ascii;
-    let mut color = ColorModeId::TrueColor;
-    let mut fill = CellFillMode::Veil;
-    let mut iris_arg: Option<String> = None;
-    let mut skin_arg: Option<String> = None;
-    let mut cols: usize = 100;
-    let mut rows: usize = 32;
-    let mut seed: u32 = 2026;
-    let mut fps: u64 = 24;
-    let mut plain = false;
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut cfg = EyeConfig::default();
+    let mut cols: usize = env::var("COLUMNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100);
+    let mut rows: usize = env::var("LINES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(34);
+    let mut fps: f32 = 24.0;
     let mut once = false;
-    let mut stdin_json = false;
+    let mut stdin_cmd = false;
+    let mut custom_iris = false;
+    let mut custom_skin = false;
+    let mut plain_text = false;
+    let mut bench_iters: usize = 0;
     let mut dump_ppm: Option<String> = None;
-    let mut bench: usize = 0;
 
     let mut i = 0;
     while i < args.len() {
-        let a = args[i].as_str();
-        let next = |idx: &mut usize| -> Option<String> {
+        let next = |idx: &mut usize| -> String {
             *idx += 1;
-            args.get(*idx).cloned()
+            args.get(*idx).cloned().unwrap_or_default()
         };
-        match a {
+        match args[i].as_str() {
             "-h" | "--help" => {
                 print_help();
                 return;
             }
+            "--list" => {
+                print_list();
+                return;
+            }
             "--anatomy" => {
-                if let Some(v) = next(&mut i) {
-                    if let Some(id) = AnatomyId::from_str_name(&v) {
-                        anatomy = id;
-                    }
+                if let Some(a) = AnatomyId::from_str_name(&next(&mut i)) {
+                    cfg.anatomy = a;
                 }
             }
             "--emotion" => {
-                if let Some(v) = next(&mut i) {
-                    if let Some(id) = EmotionId::from_str_name(&v) {
-                        emotion = id;
-                    }
+                if let Some(e) = EmotionId::from_str_name(&next(&mut i)) {
+                    cfg.emotion = e;
                 }
             }
             "--intensity" => {
-                if let Some(v) = next(&mut i) {
-                    if let Ok(f) = v.parse::<f32>() {
-                        intensity = f.clamp(0.0, 1.0);
-                    }
+                if let Ok(v) = next(&mut i).parse::<f32>() {
+                    cfg.intensity = v;
                 }
             }
             "--style" | "--render" => {
-                if let Some(v) = next(&mut i) {
-                    if let Some(id) = RenderModeId::from_str_name(&v) {
-                        style = id;
-                    }
+                if let Some(r) = RenderModeId::from_str_name(&next(&mut i)) {
+                    cfg.render_mode = r;
                 }
             }
             "--color" => {
-                if let Some(v) = next(&mut i) {
-                    if let Some(id) = ColorModeId::from_str_name(&v) {
-                        color = id;
-                    }
+                if let Some(c) = ColorModeId::from_str_name(&next(&mut i)) {
+                    cfg.color_mode = c;
                 }
             }
             "--fill" => {
-                if let Some(v) = next(&mut i) {
-                    fill = match v.to_ascii_lowercase().as_str() {
-                        "void" => CellFillMode::Void,
-                        "solid" => CellFillMode::Solid,
-                        _ => CellFillMode::Veil,
-                    };
+                if let Some(f) = CellFillMode::from_str_name(&next(&mut i)) {
+                    cfg.cell_fill = f;
                 }
             }
-            "--iris" => iris_arg = next(&mut i),
-            "--skin" => skin_arg = next(&mut i),
+            "--iris" => {
+                if let Some(idx) = find_iris(&next(&mut i)) {
+                    cfg.iris = idx;
+                    custom_iris = true;
+                }
+            }
+            "--skin" => {
+                if let Some(idx) = find_skin(&next(&mut i)) {
+                    cfg.skin = idx;
+                    custom_skin = true;
+                }
+            }
+            "--organism" => {
+                if let Some(idx) = find_organism(&next(&mut i)) {
+                    cfg.organism = idx;
+                }
+            }
             "--cols" => {
-                if let Some(v) = next(&mut i) {
-                    cols = v.parse().unwrap_or(cols).clamp(24, 600);
+                if let Ok(v) = next(&mut i).parse::<usize>() {
+                    cols = v.clamp(20, 400);
                 }
             }
             "--rows" => {
-                if let Some(v) = next(&mut i) {
-                    rows = v.parse().unwrap_or(rows).clamp(10, 300);
-                }
-            }
-            "--seed" => {
-                if let Some(v) = next(&mut i) {
-                    seed = v.parse().unwrap_or(seed);
+                if let Ok(v) = next(&mut i).parse::<usize>() {
+                    rows = v.clamp(8, 200);
                 }
             }
             "--fps" => {
-                if let Some(v) = next(&mut i) {
-                    fps = v.parse().unwrap_or(fps).clamp(1, 240);
+                if let Ok(v) = next(&mut i).parse::<f32>() {
+                    fps = v.clamp(1.0, 240.0);
                 }
             }
-            "--plain" => plain = true,
+            "--seed" => {
+                if let Ok(v) = next(&mut i).parse::<u32>() {
+                    cfg.seed = v;
+                }
+            }
+            "--hd" => cfg.pixel_mode = uncanny_eye_core::PixelSubMode::Hd,
+            "--text" => plain_text = true,
             "--once" => once = true,
-            "--stdin-json" => stdin_json = true,
-            "--dump-ppm" => dump_ppm = next(&mut i),
-            "--bench" => {
-                if let Some(v) = next(&mut i) {
-                    bench = v.parse().unwrap_or(0);
+            "--bench" | "--benchmark" => {
+                if let Ok(v) = next(&mut i).parse::<usize>() {
+                    bench_iters = v.clamp(1, 10_000);
                 }
             }
-            _ => {}
+            "--dump-ppm" => {
+                let p = next(&mut i);
+                if !p.is_empty() {
+                    dump_ppm = Some(p);
+                }
+            }
+            "--stdin-cmd" | "--stdin-json" => stdin_cmd = true,
+            other => {
+                eprintln!("Unknown argument: {other}");
+            }
         }
         i += 1;
     }
 
-    let mut engine = EyeEngine::new(seed);
-    engine.set_anatomy(anatomy, true);
-    engine.config.render_mode = style;
-    engine.config.pixel_mode = PixelSubMode::HalfBlock;
-    engine.config.color_mode = color;
-    engine.config.cell_fill = fill;
-    if let Some(name) = iris_arg {
-        if let Some(idx) = find_iris_idx(&name) {
-            engine.config.iris_idx = idx;
-        }
+    if !custom_iris {
+        cfg.iris = cfg.profile_iris[cfg.anatomy as usize];
     }
-    if let Some(name) = skin_arg {
-        if let Some(idx) = find_skin_idx(&name) {
-            engine.config.skin_idx = idx;
-        }
+    if !custom_skin && cfg.anatomy.is_human() {
+        cfg.skin = cfg.profile_skin[cfg.anatomy as usize];
     }
-    engine.set_emotion_immediate(emotion, intensity);
-    engine.set_behavior(if once || bench > 0 {
-        BehaviorModeId::Manual
-    } else {
-        BehaviorModeId::Auto
-    });
-    engine.animation.force_open();
+    cfg.sanitize();
 
-    let cell_w = 6.0f32;
-    let cell_h = if matches!(style, RenderModeId::Pixel) {
-        cell_w * 1.92
-    } else {
-        cell_w * 1.72
-    };
+    let cell_w = 4.0f32;
+    let cell_h = if cfg.render_mode.is_pixel() { 8.0 } else { 7.2 };
     let view = RenderView {
         w: cols as f32 * cell_w,
         h: rows as f32 * cell_h,
@@ -200,148 +219,110 @@ fn main() {
         zoom: 1.0,
     };
 
-    if let Some(ppm_path) = dump_ppm {
-        engine.config.render_mode = RenderModeId::Pixel;
-        engine.step_and_render(0.016, cols, rows, view);
+    if let Some(path) = dump_ppm {
+        cfg.render_mode = RenderModeId::Pixel;
+        let mut engine = EyeEngine::new(cfg);
+        engine.render_static_frame(cols, rows, view, 0.25);
         let pw = engine.renderer.pix_w;
         let ph = engine.renderer.pix_h;
-        if let Ok(mut f) = File::create(&ppm_path) {
-            let _ = write!(f, "P6\n{} {}\n255\n", pw, ph);
-            let mut rgb = Vec::with_capacity(pw * ph * 3);
-            for px in engine.renderer.rgba.chunks_exact(4) {
-                rgb.push(px[0]);
-                rgb.push(px[1]);
-                rgb.push(px[2]);
-            }
-            let _ = f.write_all(&rgb);
-            println!("wrote {} ({}x{})", ppm_path, pw, ph);
+        let mut buf = format!("P6\n{pw} {ph}\n255\n").into_bytes();
+        buf.reserve(pw * ph * 3);
+        for px in engine.renderer.pix_rgba.chunks_exact(4) {
+            buf.extend_from_slice(&px[..3]);
         }
+        if let Err(e) = std::fs::write(&path, &buf) {
+            eprintln!("Failed to write PPM {path}: {e}");
+            std::process::exit(1);
+        }
+        println!("Wrote {path} ({pw}x{ph}, {} bytes)", buf.len());
         return;
     }
 
-    if stdin_json {
-        let stdin = io::stdin();
-        let mut stdout = io::stdout().lock();
-        let extract_str = |line: &str, key: &str| -> Option<String> {
-            let pat = format!("\"{}\"", key);
-            let pos = line.find(&pat)?;
-            let rest = &line[pos + pat.len()..];
-            let colon = rest.find(':')?;
-            let after = rest[colon + 1..].trim_start();
-            let q = after.strip_prefix('"')?;
-            let end = q.find('"')?;
-            Some(q[..end].to_string())
-        };
-        let extract_num = |line: &str, key: &str| -> Option<f32> {
-            let pat = format!("\"{}\"", key);
-            let pos = line.find(&pat)?;
-            let rest = &line[pos + pat.len()..];
-            let colon = rest.find(':')?;
-            let after = rest[colon + 1..].trim_start();
-            let end = after.find(|c: char| !c.is_ascii_digit() && c != '.' && c != '-').unwrap_or(after.len());
-            after[..end].parse::<f32>().ok()
-        };
-        for line in stdin.lock().lines().map_while(Result::ok) {
-            if let Some(a) = extract_str(&line, "anatomy").and_then(|s| AnatomyId::from_str_name(&s)) {
-                engine.set_anatomy(a, true);
-            }
-            if let Some(st) = extract_str(&line, "style").and_then(|s| RenderModeId::from_str_name(&s)) {
-                engine.config.render_mode = st;
-            }
-            if let Some(cm) = extract_str(&line, "color").and_then(|s| ColorModeId::from_str_name(&s)) {
-                color = cm;
-                engine.config.color_mode = cm;
-            }
-            if let Some(ir) = extract_str(&line, "iris").and_then(|s| find_iris_idx(&s)) {
-                engine.config.iris_idx = ir;
-            }
-            if let Some(sk) = extract_str(&line, "skin").and_then(|s| find_skin_idx(&s)) {
-                engine.config.skin_idx = sk;
-            }
-            let iv = extract_num(&line, "intensity");
-            if let Some(em) = extract_str(&line, "emotion").and_then(|s| EmotionId::from_str_name(&s)) {
-                engine.set_emotion_immediate(em, iv.unwrap_or(engine.config.intensity));
-            } else if let Some(v) = iv {
-                engine.config.intensity = v.clamp(0.0, 1.0);
-            }
-            if line.contains("\"blink\":true") || line.contains("\"blink\": true") {
-                engine.animation.blink(1.0, 1.0);
-            }
-            engine.step_and_render(0.016, cols, rows, view);
-            if once {
-                let frame = if plain { engine.export_text() } else { engine.export_ansi(color) };
-                let _ = writeln!(stdout, "{}", frame);
-                let _ = stdout.flush();
-            }
+    if bench_iters > 0 {
+        let mut engine = EyeEngine::new(cfg);
+        for _ in 0..40 {
+            engine.step(0.033);
         }
-        return;
-    }
-
-    if bench > 0 {
-        for _ in 0..8 {
-            engine.step_and_render(0.001, cols, rows, view);
+        for _ in 0..10 {
+            engine.step(0.0055);
+            engine.shade(cols, rows, view);
         }
-        let mut samples = Vec::with_capacity(bench);
-        for _ in 0..bench {
+        let mut times = Vec::with_capacity(bench_iters);
+        for _ in 0..bench_iters {
             let t0 = Instant::now();
-            engine.render(cols, rows, view);
-            samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+            engine.step(0.0055);
+            engine.shade(cols, rows, view);
+            times.push(t0.elapsed().as_secs_f64() * 1000.0);
         }
-        samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let sum: f64 = samples.iter().sum();
-        let avg = sum / samples.len() as f64;
-        let p = |q: f64| samples[((q * (samples.len() - 1) as f64) as usize).min(samples.len() - 1)];
-        let pixels = (engine.renderer.pix_w * engine.renderer.pix_h).max(1) as f64;
-        let hit180 = samples.iter().filter(|&&x| x <= 5.556).count() * 100 / samples.len();
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let avg = times.iter().sum::<f64>() / times.len() as f64;
+        let p50 = times[times.len() / 2];
+        let p95 = times[(times.len() * 95) / 100];
+        let over180 = times.iter().filter(|&&t| t > 5.556).count();
+        let grid = if engine.renderer.last_is_pixel {
+            format!("{}x{}", engine.renderer.pix_w, engine.renderer.pix_h)
+        } else {
+            format!("{cols}x{rows}")
+        };
         println!(
-            "anatomy={} emotion={} style={:?} grid={}x{} (pix {}x{}) frames={} avg={:.3}ms p50={:.3}ms p95={:.3}ms max={:.3}ms ({:.1} FPS, {:.1} ns/px, <=5.56ms: {}%)",
-            anatomy.as_str(),
-            emotion.as_str(),
-            style,
-            cols,
-            rows,
-            engine.renderer.pix_w,
-            engine.renderer.pix_h,
-            bench,
-            avg,
-            p(0.50),
-            p(0.95),
-            *samples.last().unwrap_or(&avg),
-            1000.0 / avg,
-            (avg * 1e6) / pixels,
-            hit180,
+            "bench [{grid}] n={bench_iters} avg={avg:.2}ms p50={p50:.2}ms p95={p95:.2}ms fps={:.1} >5.56ms={over180}/{bench_iters}",
+            1000.0 / avg
         );
         return;
     }
 
-    let mut stdout = io::stdout().lock();
     if once {
-        engine.step_and_render(0.016, cols, rows, view);
-        let frame = if plain {
-            engine.export_text()
+        let mut engine = EyeEngine::new(cfg);
+        let cm = engine.config.color_mode;
+        engine.render_static_frame(cols, rows, view, 0.25);
+        if plain_text {
+            println!("{}", engine.export_text());
         } else {
-            engine.export_ansi(color)
-        };
-        let _ = writeln!(stdout, "{}", frame);
+            println!("{}", engine.export_ansi(cm));
+        }
         return;
     }
 
-    let frame_dur = Duration::from_millis(1000 / fps);
+    let engine = Arc::new(Mutex::new(EyeEngine::new(cfg)));
+    if stdin_cmd {
+        let eng_bg = Arc::clone(&engine);
+        thread::spawn(move || {
+            let stdin = io::stdin();
+            for line in stdin.lock().lines().map_while(Result::ok) {
+                if let Ok(mut e) = eng_bg.lock() {
+                    let res = e.execute_command(&line);
+                    if !res.ok {
+                        eprintln!("[cmd] {}", res.message);
+                    }
+                }
+            }
+        });
+    }
+
+    let mut stdout = io::stdout().lock();
     let _ = write!(stdout, "\x1b[?25l\x1b[2J");
+    let _ = stdout.flush();
+
+    let frame_dur = Duration::from_secs_f32(1.0 / fps);
+    let mut last = Instant::now();
     loop {
-        let t0 = Instant::now();
-        engine.step_and_render(1.0 / fps as f32, cols, rows, view);
-        let frame = if plain {
-            engine.export_text()
-        } else {
-            engine.export_ansi(color)
+        let now = Instant::now();
+        let dt = now.duration_since(last).as_secs_f32().min(0.05);
+        last = now;
+        let diff = {
+            let mut e = engine.lock().unwrap();
+            e.step(dt);
+            e.shade(cols, rows, view);
+            let cm = e.config.color_mode;
+            e.renderer.to_diff_ansi(cm)
         };
-        if write!(stdout, "\x1b[H{}", frame).is_err() || stdout.flush().is_err() {
+        if write!(stdout, "{diff}").is_err() || stdout.flush().is_err() {
             break;
         }
-        if let Some(rem) = frame_dur.checked_sub(t0.elapsed()) {
-            thread::sleep(rem);
+        let spent = now.elapsed();
+        if spent < frame_dur {
+            thread::sleep(frame_dur - spent);
         }
     }
-    let _ = writeln!(stdout, "\x1b[?25h\x1b[0m");
+    let _ = writeln!(stdout, "\x1b[0m\x1b[?25h");
 }
