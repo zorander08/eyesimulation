@@ -31,6 +31,31 @@ use crate::types::{
 
 const MANTLE_LUT_N: usize = 256;
 
+/// Globe-only pixel regions (exposed ocular globe: sclera/iris/pupil + detail),
+/// matching the original root renderer's `inEye` scope for the membrane overlay.
+#[inline(always)]
+fn is_globe_region(reg: CellRegion) -> bool {
+    matches!(
+        reg,
+        CellRegion::Sclera
+            | CellRegion::Vein
+            | CellRegion::Iris
+            | CellRegion::Collarette
+            | CellRegion::Limbus
+            | CellRegion::Crypt
+            | CellRegion::Fleck
+            | CellRegion::Pupil
+            | CellRegion::PupilRim
+            | CellRegion::HeartPupil
+            | CellRegion::HeartRim
+            | CellRegion::Catchlight
+            | CellRegion::Meniscus
+            | CellRegion::Waterline
+            | CellRegion::Caruncle
+            | CellRegion::Membrane
+    )
+}
+
 /// Fast analytic background early-out (ported from `180-frames-best-eye`).
 /// Generous bounds: guaranteed to contain all body, lash, brow, tear and spore
 /// coverage for every anatomy, so it can only skip pure background pixels.
@@ -1257,7 +1282,12 @@ impl EyeRenderer {
         if !self.tear_anchors.is_empty() && y > -0.15 {
             self.apply_tears(x, y, &mut out, fc.refl, fc.is_pixel, fc.aa);
         }
-        self.apply_membrane(x, y, &mut out, pose, config);
+        // The restored membrane overlays only the exposed ocular globe — exactly the
+        // original root scope (`inEye` branch of its pixel loop), never the mantle,
+        // skin or background.
+        if is_globe_region(out.reg) {
+            self.apply_membrane(x, y, &mut out, pose, config);
+        }
         out
     }
 
