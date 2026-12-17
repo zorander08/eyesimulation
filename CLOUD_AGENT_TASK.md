@@ -10,7 +10,7 @@
 | Папка | Кратко |
 |---|---|
 | `1st-best-eye-v3-1st-try/` | Rust/WASM, три анатомии, dashboard в стиле `best-eye`, 12 эмоций, зрачок-сердце, Rust CLI. |
-| `2nd-best-eye-v3-1st-try/` | Rust/WASM, эстетика `second-best-eye`, 15 радужек, 7 оттенков кожи, 16 пресетов, Agent API v4.0, список исправленных багов. |
+| `180-frames-best-eye/` | Та самая плавная версия на 180 кадров: Rust/WASM, эстетика `second-best-eye`, 15 радужек, 7 оттенков кожи, 16 пресетов, Agent API v4.0, список исправленных багов. |
 | `1st-best-eye-v4-2nd-try/` | Rust/WASM Edition: 22 радужки, 14 оттенков кожи, 9 режимов рендеринга, 12 эмоций. |
 | `2nd-best-eye-v4-2nd-try/` | Unified Studio: 24 радужки, 15 оттенков кожи, 12 пресетов, гибридная консоль. |
 | `3d-best-eye-v4-2nd-try/` | Unified Rust/WASM на `wasm-bindgen`, CLI на `crossterm`, живые замеры в Chromium. |
